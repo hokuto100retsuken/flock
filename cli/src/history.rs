@@ -1,4 +1,4 @@
-//! Claude Code と Antigravity CLI の最近の会話を、新しい順に1行1件で出す。サイドバーの Resume が使う。
+//! Claude Code と Antigravity CLI の最近の会話を、新しい順に1行1件で出す。Resume の一覧も同じものを使う。
 //! どちらも公開されていない形式なので、読めないファイルや行は飛ばし、一覧全体は止めない
 use std::{
     cmp::Reverse,

@@ -1,4 +1,4 @@
-//! Claude Code と Antigravity CLI の全体の設定に、状態をサイドバーへ送るフックを足す
+//! Claude Code と Antigravity CLI の全体の設定に、エージェントの状態を flock へ送るフックを足す
 use std::{fs, path::Path};
 
 use serde_json::{json, Value};

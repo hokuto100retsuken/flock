@@ -39,11 +39,11 @@ static DETACHED: AtomicBool = AtomicBool::new(false);
 /// fresh なら、前回のエージェントを戻さずに1体だけで始める
 pub fn run(fresh: bool) -> Result {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("flock tui must be run in a terminal".into());
+        return Err("flock must be run in a terminal".into());
     }
     if fresh {
         if UnixStream::connect(socket_path()).is_ok() {
-            return Err("flock tui is running; quit all its agents before starting fresh".into());
+            return Err("flock is running; quit all its agents before starting fresh".into());
         }
         let saved = saved_path();
         if saved.exists() {
@@ -146,7 +146,7 @@ fn send(writer: &Mutex<UnixStream>, request: &Request) -> io::Result<()> {
 fn detached() -> Result {
     // 画面を戻してから出す
     RawMode::leave();
-    eprintln!("flock: detached; run flock tui to reattach");
+    eprintln!("flock: detached; run flock to reattach");
     Ok(())
 }
 
@@ -233,7 +233,7 @@ fn connect() -> Result<UnixStream> {
     let exe = env::current_exe().map_err(|e| format!("cannot find the flock command: {e}"))?;
     let mut command = Command::new(exe);
     command
-        .arg("tui-daemon")
+        .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);

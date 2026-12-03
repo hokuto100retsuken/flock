@@ -65,10 +65,6 @@ impl Term {
         if let Ok(socket) = std::path::absolute(super::socket_path()) {
             builder.env("FLOCK_SOCKET", socket);
         }
-        // zellij の中から起動されたときに、フックが zellij へ送らないようにする
-        for var in ["ZELLIJ", "ZELLIJ_PANE_ID", "ZELLIJ_SESSION_NAME"] {
-            builder.env_remove(var);
-        }
         let child = pair
             .slave
             .spawn_command(builder)

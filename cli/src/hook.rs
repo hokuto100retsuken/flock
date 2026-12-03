@@ -1,6 +1,5 @@
-//! Claude Code と Antigravity CLI のフックから呼び、このペインの状態をサイドバーへ送る。
-//! flock tui のエージェントならデーモンへ送る。どちらの中でもなければ何もしない。
-//! フックを止めないよう、失敗はすべて無視する
+//! Claude Code と Antigravity CLI のフックから呼び、エージェントの状態を flock のデーモンへ送る。
+//! flock の外で動いているエージェントでは何もしない。フックを止めないよう、失敗はすべて無視する
 use std::{
     env, fs,
     io::{self, Read},
@@ -11,7 +10,7 @@ use std::{
 
 use serde_json::{json, Value};
 
-use crate::{pipe, state_dir, tui};
+use crate::{state_dir, tui};
 
 /// 詳細のファイルを残す期間
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
@@ -27,11 +26,10 @@ pub fn run(state: &str) {
     } else {
         input
     };
-    let agent = env::var("FLOCK_PANE_ID").ok().and_then(|v| v.parse().ok());
-    let pane = env::var("ZELLIJ_PANE_ID").ok();
-    if agent.is_none() && pane.is_none() {
+    // デーモンがエージェントを起動するときに渡す番号
+    let Some(agent) = env::var("FLOCK_PANE_ID").ok().and_then(|v| v.parse().ok()) else {
         return;
-    }
+    };
     let now = Local::now();
     let summary = summary(&input);
     let file = summary
@@ -39,27 +37,15 @@ pub fn run(state: &str) {
         .and_then(|_| write_detail(&input, &now))
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    if let Some(agent) = agent {
-        return tui::report(tui::Report {
-            agent,
-            state: state.to_owned(),
-            session: str(&input["session_id"]).to_owned(),
-            time: now.clock(),
-            file,
-            summary: summary.unwrap_or_default(),
-        });
-    }
-    let Some(pane) = pane else {
-        return;
-    };
-    let mut args = format!("pane={pane},state={state}");
-    // 会話の ID。Ctrl+q で終了した後に flock を開き直すと、この会話の続きから起動する
-    if let Some(session) = input["session_id"].as_str() {
-        args += &format!(",session={session}");
-    }
-    // 中身は「時刻 タブ 詳細のファイル タブ ログの1行」
-    let payload = format!("{}\t{file}\t{}", now.clock(), summary.unwrap_or_default());
-    pipe("flock", Some(&args), &payload);
+    tui::report(tui::Report {
+        agent,
+        state: state.to_owned(),
+        // 会話の ID。flock を起動し直したときに、この会話の続きから起動する
+        session: str(&input["session_id"]).to_owned(),
+        time: now.clock(),
+        file,
+        summary: summary.unwrap_or_default(),
+    });
 }
 
 /// Antigravity CLI のフックの入力を Claude Code の形に読み替える。
@@ -102,7 +88,7 @@ fn summary(input: &Value) -> Option<String> {
     }
 }
 
-/// ログの行を押したときに開く詳細（flock tui では最初から展開して出す）。指示は全文、ツールは入力のすべてと結果の先頭
+/// ログに展開して出す詳細。指示は全文、ツールは入力のすべてと結果の先頭
 fn detail(input: &Value) -> String {
     match input["hook_event_name"].as_str() {
         Some("UserPromptSubmit") => str(&input["prompt"]).to_owned(),
