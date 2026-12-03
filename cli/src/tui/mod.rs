@@ -6,6 +6,7 @@ mod diff;
 mod input;
 mod log;
 mod proto;
+mod repos;
 mod resume;
 mod term;
 mod worktree;

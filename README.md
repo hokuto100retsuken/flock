@@ -58,7 +58,7 @@ flock history      # list recent Claude Code and Antigravity conversations (used
 | Key | Action |
 |---|---|
 | `Alt+j` / `Alt+k` | select the next / previous agent |
-| `Alt+n` | `＋ new`: pick Claude Code, Antigravity or Resume (`↑` / `↓` or `j` / `k`, `Enter`) |
+| `Alt+n` | `＋ new`: pick Claude Code, Antigravity or Resume (`↑` / `↓` or `j` / `k`, `Enter`), then the repository and the branch |
 | `Alt+r` | Resume a past conversation |
 | `Alt+d` | show the selected agent's `git diff` instead of its terminal |
 | `Alt+w` | move the selected agent to a new worktree, with its uncommitted changes and its conversation |
@@ -67,9 +67,13 @@ flock history      # list recent Claude Code and Antigravity conversations (used
 
 Everything else goes to the selected agent. You can also click an agent or `＋ new` in the list.
 
+### Choosing the repository
+
+After picking Claude Code or Antigravity in `＋ new`, pick the repository to start in. The folder where you ran `flock` comes first, then the repositories of the running agents, then the ones from `ghq list` (or, without ghq, the folders of your recent conversations). Type to filter, move with `↑` / `↓` and press `Enter`. Typing a path that starts with `/` or `~/` offers that folder. `Esc` cancels.
+
 ### Starting an agent in a worktree
 
-After picking Claude Code or Antigravity in `＋ new`, type a branch name and press `Enter`. flock creates a worktree at `<repo>/../<repo>-worktrees/<branch>` and starts the agent there, named after the branch. The branch is created from the current HEAD if it doesn't exist, and an existing worktree folder is reused. Press `Enter` with no name to start in the folder where you ran `flock`.
+After picking the repository, type a branch name and press `Enter`. flock creates a worktree at `<repo>/../<repo>-worktrees/<branch>` and starts the agent there, named after the branch. The branch is created from the current HEAD if it doesn't exist, and an existing worktree folder is reused. Press `Enter` with no name to start in the repository as it is.
 
 ### Moving an agent to a worktree
 

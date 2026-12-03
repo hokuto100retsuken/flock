@@ -28,6 +28,7 @@ use super::{
     input::{self, Key, Mouse, Piece},
     log::Log,
     proto::{self, Reply, Request},
+    repos::{self, Picker},
     resume::{self, Action, Conversation, Resume},
     saved_path, socket_path,
     term::Term,
@@ -54,6 +55,8 @@ pub enum Event {
     Worktree(Kind, String, Result<PathBuf>, Instant),
     /// エージェントを worktree へ移す支度が済んだ。どのエージェントか、ブランチ、移した結果
     Moved(u32, String, Result<worktree::Moved>),
+    /// リポジトリの候補を読み終えた。一覧で相対のパスで出す基準のフォルダと、候補
+    Repos(Option<PathBuf>, Vec<PathBuf>),
 }
 
 struct Client {
@@ -140,6 +143,8 @@ const QUICK_EXIT: Duration = Duration::from_secs(5);
 /// working のアイコンをこの順に回す
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN: Duration = Duration::from_millis(100);
+/// ＋ new のリポジトリの選択肢で、一度に出す候補の数
+const REPO_ROWS: usize = 8;
 /// ホイール1回で動かす行数
 const WHEEL_LINES: isize = 3;
 const HINT: [&str; 2] = [
@@ -218,6 +223,8 @@ struct Daemon {
     menu: Option<usize>,
     /// ＋ new で種類を選んだ後に打つ、worktree を作るブランチの名前。空なら今のフォルダで起動する
     branch: Option<(Purpose, String)>,
+    /// ＋ new で種類を選んだ後に出す、起動するリポジトリの選択肢
+    repo: Option<(Kind, Picker)>,
     /// 一覧の下にログを出す。Alt+g で切り替える
     show_log: bool,
     /// 遡って見ているログの、一番上の行。None なら新しいものに付いていく。
@@ -321,6 +328,7 @@ impl Daemon {
             cwd: PathBuf::from("/"),
             menu: None,
             branch: None,
+            repo: None,
             resume: None,
             diff: None,
             show_log: true,
@@ -382,6 +390,11 @@ impl Daemon {
                 }
             }
             Event::Moved(id, branch, moved) => self.moved(id, branch, moved),
+            Event::Repos(root, repos) => {
+                if let Some((_, picker)) = &mut self.repo {
+                    picker.loaded(root, repos);
+                }
+            }
             Event::History(conversations) => {
                 if let Some(resume) = &mut self.resume {
                     resume.loaded(conversations);
@@ -458,12 +471,11 @@ impl Daemon {
                     'k' => self.select(agents::neighbor(self.agents.len(), self.active, -1)),
                     'n' => {
                         self.resume = None;
-                        self.menu = if self.menu.is_some() || self.branch.is_some() {
-                            None
-                        } else {
-                            Some(0)
-                        };
+                        let open =
+                            self.menu.is_some() || self.branch.is_some() || self.repo.is_some();
+                        self.menu = if open { None } else { Some(0) };
                         self.branch = None;
+                        self.repo = None;
                     }
                     'g' => self.show_log = !self.show_log,
                     'r' if self.resume.is_some() => self.resume = None,
@@ -585,6 +597,7 @@ impl Daemon {
             match piece {
                 Piece::Mouse(mouse) => self.mouse(mouse),
                 Piece::Bytes(bytes) if self.resume.is_some() => self.resume_keys(bytes),
+                Piece::Bytes(bytes) if self.repo.is_some() => self.repo_keys(bytes),
                 Piece::Bytes(bytes) if self.branch.is_some() => self.branch_keys(bytes),
                 Piece::Bytes(bytes) if self.menu.is_some() => self.menu_keys(bytes),
                 Piece::Bytes(bytes) if self.diff.is_some() => self.diff_keys(bytes),
@@ -623,6 +636,7 @@ impl Daemon {
                     Some(Click::New) => {
                         self.resume = None;
                         self.branch = None;
+                        self.repo = None;
                         self.menu = if self.menu.is_some() { None } else { Some(0) };
                     }
                     Some(Click::Choice(i)) => {
@@ -697,8 +711,8 @@ impl Daemon {
                     // 残りのキーはブランチの名前か Resume の絞り込みに使う
                     return match Kind::ALL.get(index) {
                         Some(kind) => {
-                            self.branch = Some((Purpose::New(*kind), String::new()));
-                            self.branch_keys(&bytes[1..])
+                            self.open_repo(*kind);
+                            self.repo_keys(&bytes[1..])
                         }
                         None => {
                             self.open_resume();
@@ -731,7 +745,7 @@ impl Daemon {
         let Some((purpose, branch)) = &mut self.branch else {
             return;
         };
-        let purpose = *purpose;
+        let purpose = purpose.clone();
         let (key, rest) = input::edit_line(branch, bytes);
         match key {
             None | Some(Key::Up | Key::Down) => return self.branch_keys_rest(rest),
@@ -742,7 +756,7 @@ impl Daemon {
                 };
                 let branch = branch.trim().to_owned();
                 match purpose {
-                    Purpose::New(kind) => self.create(kind, branch),
+                    Purpose::New(kind, cwd) => self.create(kind, branch, cwd),
                     Purpose::Move(id) if !branch.is_empty() => self.move_agent(id, branch),
                     Purpose::Move(_) => {}
                 }
@@ -759,8 +773,7 @@ impl Daemon {
     }
 
     /// branch が空なら今のフォルダで、あればその worktree を用意して起動する
-    fn create(&mut self, kind: Kind, branch: String) {
-        let cwd = self.cwd.clone();
+    fn create(&mut self, kind: Kind, branch: String, cwd: PathBuf) {
         if branch.is_empty() {
             return self.start(kind, name_of(&cwd), cwd, None);
         }
@@ -776,6 +789,44 @@ impl Daemon {
             let prepared = worktree::prepare(&cwd, &branch);
             let _ = events.send(Event::Worktree(kind, branch, prepared, requested));
         });
+    }
+
+    /// 起動するリポジトリを選ぶ。今のフォルダと動いているエージェントのリポジトリはすぐ出し、残りは別のスレッドで読む
+    fn open_repo(&mut self, kind: Kind) {
+        let mut first = vec![self.cwd.clone()];
+        for agent in &self.agents {
+            let repo = repos::main_repo(&agent.cwd);
+            if !first.contains(&repo) {
+                first.push(repo);
+            }
+        }
+        self.repo = Some((kind, Picker::new(first)));
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let (root, repos) = repos::load();
+            let _ = events.send(Event::Repos(root, repos));
+        });
+    }
+
+    fn repo_keys(&mut self, bytes: &[u8]) {
+        let Some((kind, picker)) = &mut self.repo else {
+            return;
+        };
+        let kind = *kind;
+        let (action, rest) = picker.keys(bytes);
+        match action {
+            repos::Action::None => {}
+            repos::Action::Cancel => {
+                self.repo = None;
+                self.input(rest);
+            }
+            // 続けて届いた分はブランチの名前に使う
+            repos::Action::Choose(path) => {
+                self.repo = None;
+                self.branch = Some((Purpose::New(kind, path), String::new()));
+                self.branch_keys(rest);
+            }
+        }
     }
 
     /// Alt+w。映しているエージェントを worktree へ移すため、ブランチの名前を聞く
@@ -881,6 +932,7 @@ impl Daemon {
     fn open_resume(&mut self) {
         self.menu = None;
         self.branch = None;
+        self.repo = None;
         self.diff = None;
         self.resume = Some(Resume::default());
         let events = self.events.clone();
@@ -1086,6 +1138,7 @@ impl Daemon {
             active: self.active,
             menu: self.menu,
             branch: self.branch.as_ref(),
+            repo: self.repo.as_ref(),
             notice: self.notice.as_deref(),
             creating: &self.creating,
             show_log: self.show_log,
@@ -1111,6 +1164,7 @@ impl Daemon {
             // 選択肢を開いている間はキーが選択肢に行くので、エージェントのカーソルは出さない
             if self.menu.is_none()
                 && self.branch.is_none()
+                && self.repo.is_none()
                 && !vt.hide_cursor()
                 && vt.scrollback() == 0
             {
@@ -1148,6 +1202,7 @@ struct List<'a> {
     active: usize,
     menu: Option<usize>,
     branch: Option<&'a (Purpose, String)>,
+    repo: Option<&'a (Kind, Picker)>,
     notice: Option<&'a str>,
     creating: &'a [String],
     show_log: bool,
@@ -1157,10 +1212,10 @@ struct List<'a> {
 }
 
 /// ブランチの名前を何のために聞いているか
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Purpose {
     /// ＋ new で選んだ種類のエージェントを、その worktree で起動する
-    New(Kind),
+    New(Kind, PathBuf),
     /// 動いているエージェントを、その worktree へ移す
     Move(u32),
 }
@@ -1235,9 +1290,46 @@ impl List<'_> {
             }
             target = rows.len() - 1;
         }
+        if let Some((kind, picker)) = self.repo {
+            rows.push((Line::raw(format!("    {}", kind.label())), selected));
+            rows.push((
+                Line::from(vec![
+                    Span::raw("    repo: "),
+                    Span::raw(tail(&picker.query, area.width.saturating_sub(15) as usize)),
+                    Span::styled("▏", Modifier::DIM),
+                ]),
+                Style::new(),
+            ));
+            targets.extend([None, None]);
+            // 選んでいる候補のまわりを、多くても REPO_ROWS 行だけ出す
+            let filtered = picker.filtered();
+            let skip = (picker.selected() + 1).saturating_sub(REPO_ROWS);
+            for (i, path) in filtered.iter().enumerate().skip(skip).take(REPO_ROWS) {
+                let style = if i == picker.selected() {
+                    selected
+                } else {
+                    Style::new()
+                };
+                let label = picker.label(path);
+                let (name, host) = label.split_once("  ").unwrap_or((&label, ""));
+                rows.push((
+                    Line::from(vec![
+                        Span::raw(format!("     {name}  ")),
+                        Span::styled(host.to_owned(), Modifier::DIM),
+                    ]),
+                    style,
+                ));
+                targets.push(None);
+            }
+            if picker.is_loading() {
+                rows.push((Line::from("     loading…".dim()), Style::new()));
+                targets.push(None);
+            }
+            target = rows.len() - 1;
+        }
         if let Some((purpose, branch)) = self.branch {
             let (title, empty) = match purpose {
-                Purpose::New(kind) => (kind.label().to_owned(), "empty: start in this folder"),
+                Purpose::New(kind, _) => (kind.label().to_owned(), "empty: no new branch"),
                 Purpose::Move(id) => {
                     let agent = self.agents.iter().find(|a| a.term.id == *id);
                     let label = agent.map(Agent::label).unwrap_or_default();
@@ -1442,9 +1534,9 @@ mod tests {
         daemon.handle(Event::Request(1, Request::Alt('n')));
         daemon.handle(Event::Request(
             1,
-            Request::Input(b"\x1b[B\x1b[A\r\r".to_vec()),
+            Request::Input(b"\x1b[B\x1b[A\r\r\r".to_vec()),
         ));
-        // 種類を選ぶとブランチの名前を聞き、空なら今のフォルダで起動する
+        // 種類、リポジトリ（先頭は今のフォルダ）、ブランチの名前の順に聞き、ブランチが空ならそのまま起動する
         assert_eq!((daemon.menu, daemon.branch.is_none()), (None, true));
         assert_eq!(daemon.agents.len(), 2);
         assert_eq!(daemon.active, 1);
@@ -1533,7 +1625,7 @@ mod tests {
     fn ブランチ欄のenterの後に続けて打った分はエージェントへ渡す() {
         let (mut daemon, _peer) = daemon_with(&["a"], None);
         daemon.handle(Event::Request(1, Request::Alt('n')));
-        daemon.handle(Event::Request(1, Request::Input(b"\r\rhello".to_vec())));
+        daemon.handle(Event::Request(1, Request::Input(b"\r\r\rhello".to_vec())));
         assert!(daemon.branch.is_none() && daemon.creating.is_empty());
         assert_eq!(daemon.agents.len(), 2);
     }
@@ -1542,7 +1634,7 @@ mod tests {
     fn resumeを開くとブランチ欄は閉じる() {
         let (mut daemon, _peer) = daemon_with(&["a"], None);
         daemon.handle(Event::Request(1, Request::Alt('n')));
-        daemon.handle(Event::Request(1, Request::Input(b"\rfeat".to_vec())));
+        daemon.handle(Event::Request(1, Request::Input(b"\r\rfeat".to_vec())));
         assert_eq!(daemon.branch.as_ref().map(|b| b.1.as_str()), Some("feat"));
         daemon.handle(Event::Request(1, Request::Alt('r')));
         assert!(daemon.branch.is_none());
