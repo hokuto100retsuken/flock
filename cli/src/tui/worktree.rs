@@ -7,38 +7,41 @@ use std::{
 use crate::Result;
 
 /// cwd のリポジトリに branch の worktree を用意して、そのフォルダを返す。
-/// すでにあればそのまま使う。ブランチがなければ今の HEAD から作る
+/// すでに worktree があればそのまま使う。ブランチがなければ cwd の HEAD から作る
 pub fn prepare(cwd: &Path, branch: &str) -> Result<PathBuf> {
-    git(cwd, &["check-ref-format", "--branch", branch])
-        .map_err(|_| format!("{branch}: not a valid branch name"))?;
-    // worktree の中から作っても同じ置き場所になるよう、本体のリポジトリを基準にする
-    let common = git(
-        cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .map_err(|_| format!("{}: not in a git repository", cwd.display()))?;
-    let main = Path::new(&common)
-        .parent()
+    // @ や @{-1} は check-ref-format を通るが、ブランチの名前として作れない
+    if branch.contains('@') {
+        return Err(format!("{branch}: not a valid branch name"));
+    }
+    git(cwd, &["check-ref-format", "--branch", branch])?;
+    let worktrees = git(cwd, &["worktree", "list", "--porcelain"])?;
+    // 先頭が本体。worktree や submodule の中から作っても、本体の隣に置く
+    let main = worktrees
+        .lines()
+        .find_map(|l| l.strip_prefix("worktree "))
+        .map(PathBuf::from)
         .ok_or("cannot find the repository folder")?;
-    let path = path_for(main, branch).ok_or("cannot find the repository folder")?;
-    if path.is_dir() {
+    let path = path_for(&main, branch).ok_or("cannot find the repository folder")?;
+    let registered = worktrees
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .any(|w| Path::new(w) == path);
+    if registered {
         return Ok(path);
     }
+    if path.exists() {
+        return Err(format!("{} exists and is not a worktree", path.display()));
+    }
     let path_arg = path.to_string_lossy();
-    let exists = git(
-        main,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .is_ok();
-    if exists {
-        git(main, &["worktree", "add", &path_arg, branch])?;
+    let local = format!("refs/heads/{branch}");
+    if git(&main, &["rev-parse", "--verify", "--quiet", &local]).is_ok() {
+        git(&main, &["worktree", "add", &path_arg, branch])?;
     } else {
-        git(main, &["worktree", "add", "-b", branch, &path_arg])?;
+        let head = git(cwd, &["rev-parse", "HEAD"])?;
+        git(
+            &main,
+            &["worktree", "add", "-b", branch, &path_arg, head.trim()],
+        )?;
     }
     Ok(path)
 }
@@ -53,7 +56,8 @@ fn path_for(main: &Path, branch: &str) -> Option<PathBuf> {
     )
 }
 
-/// git を動かし、標準出力の1行目を返す。失敗したら標準エラーの1行目
+/// git を動かし、標準出力を返す。失敗したら、標準エラーのうち fatal: や error: の行
+/// （なければ最後の行）。git は失敗の前に「Preparing worktree」のような経過を出す
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -62,18 +66,18 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
-    let first = |bytes: &[u8]| {
-        String::from_utf8_lossy(bytes)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
     if out.status.success() {
-        Ok(first(&out.stdout))
-    } else {
-        Err(first(&out.stderr))
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let line = lines
+        .iter()
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .or(lines.last())
+        .copied()
+        .unwrap_or("git failed");
+    Err(line.to_owned())
 }
 
 #[cfg(test)]
@@ -102,6 +106,8 @@ mod tests {
                 "user.name=t",
                 "-c",
                 "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
                 "commit",
                 "-q",
                 "--allow-empty",
@@ -118,11 +124,21 @@ mod tests {
                 .canonicalize()
                 .unwrap()
         );
-        assert_eq!(git(&a, &["branch", "--show-current"]).unwrap(), "feature/a");
+        assert_eq!(
+            git(&a, &["branch", "--show-current"]).unwrap().trim(),
+            "feature/a"
+        );
         assert_eq!(prepare(&a, "feature/a").unwrap(), a);
         let b = prepare(&a, "b").unwrap();
         assert_eq!(b, root.join("repo-worktrees/b").canonicalize().unwrap());
         assert!(prepare(&repo, "bad..name").is_err());
+        assert!(prepare(&repo, "@").is_err());
+        // feature/a の親のフォルダは worktree ではない
+        assert!(prepare(&repo, "feature")
+            .unwrap_err()
+            .contains("is not a worktree"));
+        // 本体のブランチと同じ名前は、git のエラーをそのまま伝える
+        assert!(prepare(&a, "main").unwrap_err().starts_with("fatal:"));
         let _ = fs::remove_dir_all(&root);
     }
 }

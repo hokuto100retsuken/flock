@@ -111,18 +111,20 @@ impl Resume {
         self.selected = (self.selected as isize + step).clamp(0, last) as usize;
     }
 
-    pub fn keys(&mut self, bytes: &[u8]) -> Action {
-        let before = self.query.clone();
-        let keys = input::edit_line(&mut self.query, bytes);
-        if self.query != before {
-            self.selected = 0;
-        }
-        for key in keys {
+    pub fn keys(&mut self, mut bytes: &[u8]) -> Action {
+        loop {
+            let before = self.query.clone();
+            let (key, rest) = input::edit_line(&mut self.query, bytes);
+            if self.query != before {
+                self.selected = 0;
+            }
+            bytes = rest;
             match key {
-                Key::Up => self.move_by(-1),
-                Key::Down => self.move_by(1),
-                Key::Cancel => return Action::Close,
-                Key::Enter => {
+                None => return Action::None,
+                Some(Key::Up) => self.move_by(-1),
+                Some(Key::Down) => self.move_by(1),
+                Some(Key::Cancel) => return Action::Close,
+                Some(Key::Enter) => {
                     return match self.filtered().get(self.selected) {
                         Some(c) => Action::Open((*c).clone()),
                         None => Action::None,
@@ -130,7 +132,6 @@ impl Resume {
                 }
             }
         }
-        Action::None
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect) {

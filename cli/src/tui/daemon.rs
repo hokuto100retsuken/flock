@@ -33,6 +33,7 @@ use super::{
     worktree,
 };
 use crate::Result;
+use unicode_width::UnicodeWidthChar;
 
 pub enum Event {
     /// エージェントの出力
@@ -46,7 +47,8 @@ pub enum Event {
     /// Resume で選ぶ、最近の会話を読み終えた
     History(Vec<Conversation>),
     /// 新しいエージェントのための worktree を用意し終えた
-    Worktree(Kind, String, Result<PathBuf>),
+    /// 最後は作るよう頼んだ時刻
+    Worktree(Kind, String, Result<PathBuf>, Instant),
 }
 
 struct Client {
@@ -192,6 +194,10 @@ struct Daemon {
     layout: Layout,
     /// 開いている Resume の画面
     resume: Option<Resume>,
+    /// 作っている最中の worktree のブランチ
+    creating: Vec<String>,
+    /// 最後にエージェントへ打った時刻
+    typed: Instant,
     /// 一覧の下に出す、起動できなかったときの文言
     notice: Option<String>,
     /// エージェントの並びの書き出し先。テストでは書き出さない
@@ -284,6 +290,8 @@ impl Daemon {
             show_log: true,
             log_scroll: None,
             layout: Layout::default(),
+            creating: Vec::new(),
+            typed: Instant::now(),
             notice: None,
             saved_path,
             saved: String::new(),
@@ -317,13 +325,21 @@ impl Daemon {
                 }
             }
             Event::Request(..) => {}
-            Event::Worktree(kind, branch, prepared) => match prepared {
-                Ok(path) => {
-                    self.notice = None;
+            Event::Worktree(kind, branch, prepared, requested) => {
+                self.creating.retain(|b| *b != branch);
+                let path = match prepared {
+                    Ok(path) => path,
+                    Err(e) => return self.notice = Some(e),
+                };
+                // 待っている間に別のエージェントへ打っていたら、打っている途中の入力を奪わないよう映す先は変えない
+                if self.typed > requested {
+                    if let Err(e) = self.spawn(kind, branch, path, None) {
+                        self.notice = Some(e);
+                    }
+                } else {
                     self.start(kind, branch, path, None);
                 }
-                Err(e) => self.notice = Some(e),
-            },
+            }
             Event::History(conversations) => {
                 if let Some(resume) = &mut self.resume {
                     resume.loaded(conversations);
@@ -483,14 +499,20 @@ impl Daemon {
                 Piece::Bytes(bytes) if self.resume.is_some() => self.resume_keys(bytes),
                 Piece::Bytes(bytes) if self.branch.is_some() => self.branch_keys(bytes),
                 Piece::Bytes(bytes) if self.menu.is_some() => self.menu_keys(bytes),
-                Piece::Bytes(bytes) => {
-                    if let Some(agent) = self.agents.get_mut(self.active) {
-                        // 遡っている間に打ったら、打った内容が見えるよう一番下に戻す
-                        agent.term.scroll(-(agent.term.scrolled() as isize));
-                        agent.term.write(bytes);
-                    }
-                }
+                Piece::Bytes(bytes) => self.type_to_agent(bytes),
             }
+        }
+    }
+
+    fn type_to_agent(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.typed = Instant::now();
+        if let Some(agent) = self.agents.get_mut(self.active) {
+            // 遡っている間に打ったら、打った内容が見えるよう一番下に戻す
+            agent.term.scroll(-(agent.term.scrolled() as isize));
+            agent.term.write(bytes);
         }
     }
 
@@ -511,6 +533,7 @@ impl Daemon {
                     Some(Click::Agent(i)) => self.select(i),
                     Some(Click::New) => {
                         self.resume = None;
+                        self.branch = None;
                         self.menu = if self.menu.is_some() { None } else { Some(0) };
                     }
                     Some(Click::Choice(i)) => {
@@ -598,11 +621,7 @@ impl Daemon {
             };
             bytes = &bytes[len..];
         }
-        if let Some(agent) = self.agents.get_mut(self.active) {
-            if !bytes.is_empty() {
-                agent.term.write(bytes);
-            }
-        }
+        self.type_to_agent(bytes);
     }
 
     /// 一覧から起動して、そのエージェントを映す。起動できなければ一覧の下に知らせる
@@ -618,37 +637,51 @@ impl Daemon {
             return;
         };
         let kind = *kind;
-        for key in input::edit_line(branch, bytes) {
-            match key {
-                Key::Up | Key::Down => {}
-                Key::Cancel => {
-                    self.branch = None;
+        let (key, rest) = input::edit_line(branch, bytes);
+        match key {
+            None | Some(Key::Up | Key::Down) => return self.branch_keys_rest(rest),
+            Some(Key::Cancel) => self.branch = None,
+            Some(Key::Enter) => {
+                let Some((_, branch)) = self.branch.take() else {
                     return;
-                }
-                Key::Enter => {
-                    let Some((_, branch)) = self.branch.take() else {
-                        return;
-                    };
-                    let cwd = self.cwd.clone();
-                    let branch = branch.trim().to_owned();
-                    if branch.is_empty() {
-                        return self.start(kind, name_of(&cwd), cwd, None);
-                    }
-                    // checkout に時間がかかっても画面が止まらないよう、別のスレッドで作る
-                    self.notice = Some(format!("creating the worktree for {branch}…"));
-                    let events = self.events.clone();
-                    thread::spawn(move || {
-                        let prepared = worktree::prepare(&cwd, &branch);
-                        let _ = events.send(Event::Worktree(kind, branch, prepared));
-                    });
-                    return;
-                }
+                };
+                let branch = branch.trim().to_owned();
+                self.create(kind, branch);
             }
         }
+        // 閉じた後に続けて打った分は、ふだんどおりエージェントへ渡す
+        self.input(rest);
+    }
+
+    fn branch_keys_rest(&mut self, rest: &[u8]) {
+        if !rest.is_empty() {
+            self.branch_keys(rest);
+        }
+    }
+
+    /// branch が空なら今のフォルダで、あればその worktree を用意して起動する
+    fn create(&mut self, kind: Kind, branch: String) {
+        let cwd = self.cwd.clone();
+        if branch.is_empty() {
+            return self.start(kind, name_of(&cwd), cwd, None);
+        }
+        if self.creating.contains(&branch) {
+            self.notice = Some(format!("already creating the worktree for {branch}"));
+            return;
+        }
+        self.notice = None;
+        self.creating.push(branch.clone());
+        let (events, requested) = (self.events.clone(), Instant::now());
+        // checkout に時間がかかっても画面が止まらないよう、別のスレッドで作る
+        thread::spawn(move || {
+            let prepared = worktree::prepare(&cwd, &branch);
+            let _ = events.send(Event::Worktree(kind, branch, prepared, requested));
+        });
     }
 
     fn open_resume(&mut self) {
         self.menu = None;
+        self.branch = None;
         self.resume = Some(Resume::default());
         let events = self.events.clone();
         thread::spawn(move || {
@@ -827,6 +860,7 @@ impl Daemon {
             menu: self.menu,
             branch: self.branch.as_ref(),
             notice: self.notice.as_deref(),
+            creating: &self.creating,
             show_log: self.show_log,
             log_scroll: self.log_scroll,
             frame: (self.started.elapsed().as_millis() / SPIN.as_millis()) as usize,
@@ -845,7 +879,11 @@ impl Daemon {
             let area = term_area;
             let vt = term.screen();
             // 選択肢を開いている間はキーが選択肢に行くので、エージェントのカーソルは出さない
-            if self.menu.is_none() && !vt.hide_cursor() && vt.scrollback() == 0 {
+            if self.menu.is_none()
+                && self.branch.is_none()
+                && !vt.hide_cursor()
+                && vt.scrollback() == 0
+            {
                 let (row, col) = vt.cursor_position();
                 frame.set_cursor_position(Position::new(area.x + col, area.y + row));
             }
@@ -881,6 +919,7 @@ struct List<'a> {
     menu: Option<usize>,
     branch: Option<&'a (Kind, String)>,
     notice: Option<&'a str>,
+    creating: &'a [String],
     show_log: bool,
     log_scroll: Option<usize>,
     /// working のアイコンの何コマ目か
@@ -962,7 +1001,8 @@ impl List<'_> {
             rows.push((
                 Line::from(vec![
                     Span::raw("    branch: "),
-                    Span::raw(branch.as_str()),
+                    // 入りきらないときは、打っている末尾の側を見せる
+                    Span::raw(tail(branch, area.width.saturating_sub(17) as usize)),
                     Span::styled("▏", Modifier::DIM),
                 ]),
                 Style::new(),
@@ -973,6 +1013,12 @@ impl List<'_> {
             ));
             targets.extend([None, None, None]);
             target = rows.len() - 1;
+        }
+        for branch in self.creating {
+            rows.push((
+                Line::from(format!(" creating {branch}…").dim()),
+                Style::new(),
+            ));
         }
         if let Some(notice) = self.notice {
             rows.push((Line::from(format!(" {notice}").red()), Style::new()));
@@ -1070,6 +1116,21 @@ fn encode_mouse(screen: &vt100::Screen, mouse: Mouse) -> Option<Vec<u8>> {
             vec![0x1b, b'[', b'M', byte(button), byte(col), byte(row)]
         }
     })
+}
+
+/// 表示幅が width に収まるよう、s の末尾の側を取る
+fn tail(s: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut chars: Vec<char> = s
+        .chars()
+        .rev()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= width
+        })
+        .collect();
+    chars.reverse();
+    chars.into_iter().collect()
 }
 
 fn list_width(cols: u16) -> u16 {
@@ -1217,6 +1278,41 @@ mod tests {
             press: false,
         };
         assert_eq!(encode_mouse(p.screen(), release).unwrap(), b"\x1b[M#!!");
+    }
+
+    #[test]
+    fn ブランチ欄のenterの後に続けて打った分はエージェントへ渡す() {
+        let (mut daemon, _peer) = daemon_with(&["a"], None);
+        daemon.handle(Event::Request(1, Request::Alt('n')));
+        daemon.handle(Event::Request(1, Request::Input(b"\r\rhello".to_vec())));
+        assert!(daemon.branch.is_none() && daemon.creating.is_empty());
+        assert_eq!(daemon.agents.len(), 2);
+    }
+
+    #[test]
+    fn resumeを開くとブランチ欄は閉じる() {
+        let (mut daemon, _peer) = daemon_with(&["a"], None);
+        daemon.handle(Event::Request(1, Request::Alt('n')));
+        daemon.handle(Event::Request(1, Request::Input(b"\rfeat".to_vec())));
+        assert_eq!(daemon.branch.as_ref().map(|b| b.1.as_str()), Some("feat"));
+        daemon.handle(Event::Request(1, Request::Alt('r')));
+        assert!(daemon.branch.is_none());
+    }
+
+    #[test]
+    fn worktreeを待つ間に打っていたら映す先は変えない() {
+        let (mut daemon, _peer) = daemon_with(&["a"], None);
+        let requested = Instant::now();
+        daemon.handle(Event::Request(1, Request::Input(b"x".to_vec())));
+        let worktree = Event::Worktree(Kind::Claude, "b".into(), Ok("/".into()), requested);
+        daemon.handle(worktree);
+        assert_eq!((daemon.agents.len(), daemon.active), (2, 0));
+    }
+
+    #[test]
+    fn 末尾の側を表示幅に収める() {
+        assert_eq!(tail("feature/ログ", 6), "e/ログ");
+        assert_eq!(tail("ab", 6), "ab");
     }
 
     #[test]

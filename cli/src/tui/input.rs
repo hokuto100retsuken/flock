@@ -41,46 +41,37 @@ pub enum Key {
     Cancel,
 }
 
-/// 1行の入力欄のキーを読む。文字と Backspace は text に反映し、それ以外のキーを届いた順に返す。
-/// 速く打つと複数のキーが一度に届くので、先頭から1つずつ読む
-pub fn edit_line(text: &mut String, mut bytes: &[u8]) -> Vec<Key> {
-    let mut keys = Vec::new();
+/// 1行の入力欄のキーを、先頭から1つずつ読む。文字と Backspace は text に反映し、
+/// それ以外のキーが来たらそこで止めて、そのキーと残りを返す。最後まで読んだら None。
+/// 速く打つと Enter の後の文字まで一度に届くので、Enter より後は呼び出し側で扱う
+pub fn edit_line<'a>(text: &mut String, mut bytes: &'a [u8]) -> (Option<Key>, &'a [u8]) {
     while !bytes.is_empty() {
-        let len = match bytes {
-            [0x1b, b'[' | b'O', b'A', ..] => {
-                keys.push(Key::Up);
-                3
-            }
-            [0x1b, b'[' | b'O', b'B', ..] => {
-                keys.push(Key::Down);
-                3
-            }
+        let (key, len) = match bytes {
+            [0x1b, b'[' | b'O', b'A', ..] => (Some(Key::Up), 3),
+            [0x1b, b'[' | b'O', b'B', ..] => (Some(Key::Down), 3),
             // 矢印以外のキーの並び（貼り付けの印や Delete など）は読み飛ばす
-            [0x1b, b'[' | b'O', ..] => escape_len(bytes),
-            [0x1b, ..] | [0x03, ..] => {
-                keys.push(Key::Cancel);
-                1
-            }
-            [b'\r' | b'\n', ..] => {
-                keys.push(Key::Enter);
-                1
-            }
+            [0x1b, b'[' | b'O', ..] => (None, escape_len(bytes)),
+            [0x1b, ..] | [0x03, ..] => (Some(Key::Cancel), 1),
+            [b'\r' | b'\n', ..] => (Some(Key::Enter), 1),
             [0x7f | 0x08, ..] => {
                 text.pop();
-                1
+                (None, 1)
             }
-            [] | [0x00..=0x1f, ..] => 1,
+            [] | [0x00..=0x1f, ..] => (None, 1),
             [first, ..] => {
                 let len = utf8_len(*first).min(bytes.len());
                 if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
                     text.push_str(s);
                 }
-                len
+                (None, len)
             }
         };
         bytes = &bytes[len..];
+        if key.is_some() {
+            return (key, bytes);
+        }
     }
-    keys
+    (None, bytes)
 }
 
 fn utf8_len(first: u8) -> usize {
@@ -207,6 +198,16 @@ mod tests {
         );
         assert_eq!(wheel.wheel(), Some(1));
         assert_eq!(mice(b"\x1b[<1;2"), vec![Piece::Bytes(b"\x1b[<1;2")]);
+    }
+
+    #[test]
+    fn 入力欄はenterで止まり残りを返す() {
+        let mut text = String::new();
+        let (key, rest) = edit_line(&mut text, b"ab\x7fc\x1b[3~\rhello");
+        assert_eq!(
+            (text.as_str(), key, rest),
+            ("ac", Some(Key::Enter), &b"hello"[..])
+        );
     }
 
     #[test]
