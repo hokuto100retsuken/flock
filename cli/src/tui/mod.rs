@@ -3,6 +3,7 @@ mod agents;
 mod client;
 mod daemon;
 mod input;
+mod log;
 mod proto;
 mod resume;
 mod term;

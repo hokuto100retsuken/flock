@@ -874,6 +874,7 @@ dependencies = [
  "ratatui",
  "rusqlite",
  "serde_json",
+ "unicode-width 0.2.3",
  "vt100",
 ]
 

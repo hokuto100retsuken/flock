@@ -102,7 +102,7 @@ fn summary(input: &Value) -> Option<String> {
     }
 }
 
-/// ログの行を押したときに開く詳細。指示は全文、ツールは入力のすべてと結果の先頭
+/// ログの行を押したときに開く詳細（flock tui では最初から展開して出す）。指示は全文、ツールは入力のすべてと結果の先頭
 fn detail(input: &Value) -> String {
     match input["hook_event_name"].as_str() {
         Some("UserPromptSubmit") => str(&input["prompt"]).to_owned(),
@@ -111,8 +111,8 @@ fn detail(input: &Value) -> String {
             for (key, value) in input["tool_input"].as_object().into_iter().flatten() {
                 out += &format!("[{key}]\n{}\n\n", text(value));
             }
-            let response: String = text(&input["tool_response"]).chars().take(4000).collect();
-            out + "[result]\n" + &response
+            let response: String = result(&input["tool_response"]).chars().take(4000).collect();
+            out + &response
         }
         _ => str(&input["message"]).to_owned(),
     }
@@ -135,6 +135,20 @@ fn write_detail(input: &Value, now: &Local) -> Option<PathBuf> {
     let path = dir.join(format!("{}-{}.txt", now.stamp(), process::id()));
     fs::write(&path, detail(input)).ok()?;
     Some(path)
+}
+
+/// ツールの結果。Bash の stdout のように項目に分かれているものは、改行が読めるよう項目ごとに出す。
+/// 空や false の項目は何も起きなかったことを表すので省く
+fn result(value: &Value) -> String {
+    let Some(fields) = value.as_object() else {
+        return format!("[result]\n{}", text(value));
+    };
+    fields
+        .iter()
+        .filter(|(_, v)| !matches!(v, Value::Null | Value::Bool(false)) && *v != "")
+        .map(|(key, v)| format!("[result.{key}]\n{}", text(v)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn str(value: &Value) -> &str {
@@ -223,11 +237,11 @@ mod tests {
         let edit = json!({
             "hook_event_name": "PostToolUse", "tool_name": "Edit",
             "tool_input": {"file_path": "/a/main.rs", "old_string": "a\nb"},
-            "tool_response": {"ok": true}
+            "tool_response": {"stdout": "a\nb", "stderr": "", "interrupted": false}
         });
         assert_eq!(
             detail(&edit),
-            "Edit\n\n[file_path]\n/a/main.rs\n\n[old_string]\na\nb\n\n[result]\n{\"ok\":true}"
+            "Edit\n\n[file_path]\n/a/main.rs\n\n[old_string]\na\nb\n\n[result.stdout]\na\nb"
         );
     }
 

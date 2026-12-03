@@ -24,6 +24,7 @@ use ratatui::{
 use super::{
     agents::{self, Kind, Saved, Status},
     create_socket_dir,
+    log::Log,
     proto::{self, Reply, Request},
     resume::{self, Action, Conversation, Resume},
     saved_path, socket_path,
@@ -128,7 +129,7 @@ const QUICK_EXIT: Duration = Duration::from_secs(5);
 /// working のアイコンをこの順に回す
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN: Duration = Duration::from_millis(100);
-const HINT: &str = "Alt+j/k move  n new  r resume  q detach";
+const HINT: &str = "Alt+j/k·n new·r resume·g log·q detach";
 const NEW_LABEL: &str = "＋ new";
 /// ＋ new の選択肢で、エージェントの種類の後に出す、過去の会話を再開する選択肢
 const RESUME_LABEL: &str = "Resume";
@@ -143,6 +144,7 @@ struct Agent {
     /// 会話の ID。フックが報告してくるまでは分からない
     session: Option<String>,
     started: Instant,
+    log: Log,
 }
 
 impl Agent {
@@ -173,6 +175,8 @@ struct Daemon {
     cwd: PathBuf,
     /// Alt+n で開いた、起動するエージェントの選択肢。選んでいる位置
     menu: Option<usize>,
+    /// 一覧の下にログを出す。Alt+g で切り替える
+    show_log: bool,
     /// 開いている Resume の画面
     resume: Option<Resume>,
     /// 一覧の下に出す、起動できなかったときの文言
@@ -263,6 +267,7 @@ impl Daemon {
             cwd: PathBuf::from("/"),
             menu: None,
             resume: None,
+            show_log: true,
             notice: None,
             saved_path,
             saved: String::new(),
@@ -374,6 +379,7 @@ impl Daemon {
                         self.resume = None;
                         self.menu = if self.menu.is_some() { None } else { Some(0) };
                     }
+                    'g' => self.show_log = !self.show_log,
                     'r' if self.resume.is_some() => self.resume = None,
                     'r' => self.open_resume(),
                     _ => {}
@@ -433,6 +439,7 @@ impl Daemon {
             status: Status::Idle,
             session,
             started: Instant::now(),
+            log: Log::default(),
         });
         self.save();
         Ok(())
@@ -555,6 +562,9 @@ impl Daemon {
         agent.status = agent
             .status
             .after(&report.state, viewing && index == active);
+        agent
+            .log
+            .record(&report.state, &report.time, &report.file, &report.summary);
         if !report.session.is_empty() && agent.session.as_deref() != Some(&report.session) {
             agent.session = Some(report.session);
             self.save();
@@ -682,6 +692,7 @@ impl Daemon {
             active: self.active,
             menu: self.menu,
             notice: self.notice.as_deref(),
+            show_log: self.show_log,
             frame: (self.started.elapsed().as_millis() / SPIN.as_millis()) as usize,
         };
         let drawn = screen.terminal.draw(|frame| {
@@ -732,6 +743,7 @@ struct List<'a> {
     active: usize,
     menu: Option<usize>,
     notice: Option<&'a str>,
+    show_log: bool,
     /// working のアイコンの何コマ目か
     frame: usize,
 }
@@ -779,7 +791,25 @@ impl List<'_> {
             rows.push((Line::from(format!(" {notice}").red()), Style::new()));
         }
 
-        let boxed = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        // ログを出すときは、一覧は要る行数だけ（多くても半分）にして、残りをログに回す
+        let height = area.height.saturating_sub(1);
+        let list_height = if self.show_log {
+            (rows.len() as u16 + 2)
+                .clamp(5, (height / 2).max(5))
+                .min(height)
+        } else {
+            height
+        };
+        let boxed = Rect::new(area.x, area.y, area.width, list_height);
+        if self.show_log {
+            let log = Rect::new(
+                area.x,
+                area.y + list_height,
+                area.width,
+                height - list_height,
+            );
+            self.draw_log(frame, log);
+        }
         let block = Block::bordered()
             .title(" Agents ".bold())
             .border_style(Color::Green);
@@ -799,6 +829,27 @@ impl List<'_> {
         }
         let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
         frame.render_widget(Paragraph::new(format!(" {HINT}").dim()), hint);
+    }
+
+    /// 映しているエージェントのログ。新しいものを下に出す
+    fn draw_log(&self, frame: &mut Frame, area: Rect) {
+        if area.height < 3 {
+            return;
+        }
+        let agent = self.agents.get(self.active);
+        let title = match agent {
+            Some(agent) => format!(" Log: {} ", agent.name),
+            None => " Log ".to_owned(),
+        };
+        let block = Block::bordered().title(title.bold());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let Some(agent) = agent else {
+            return;
+        };
+        let lines = agent.log.lines(inner.width as usize);
+        let skip = lines.len().saturating_sub(inner.height as usize);
+        frame.render_widget(Paragraph::new(lines[skip..].to_vec()), inner);
     }
 }
 
