@@ -1,6 +1,6 @@
 [package]
 name = "flock"
-version = "0.1.11"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Run Claude Code and Antigravity CLI agents side by side in one terminal"
