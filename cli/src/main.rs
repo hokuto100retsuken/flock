@@ -2,6 +2,7 @@ mod history;
 mod hook;
 mod layout;
 mod setup;
+mod tui;
 
 use std::{
     env,
@@ -23,6 +24,7 @@ Usage:
   flock focus N      move to agent N in the sidebar
   flock next|prev    move to the next / previous agent
   flock history      list recent Claude Code and Antigravity conversations (used by the sidebar's Resume)
+  flock tui          start the version without zellij (in development); reattach if it is running
   flock setup        add the hooks that report state to the sidebar to your Claude Code and Antigravity CLI settings
   flock hook STATE   called from the agent's hooks (working|blocked|stop|idle|end)";
 
@@ -44,6 +46,8 @@ fn main() -> ExitCode {
         }
         Some("history") => history::run(),
         Some("setup") => setup::run(),
+        Some("tui") => tui::client(),
+        Some("tui-daemon") => tui::daemon(),
         Some("hook") => Ok(hook::run(args.get(1).map(String::as_str).unwrap_or_default())),
         _ => {
             eprintln!("{USAGE}");
