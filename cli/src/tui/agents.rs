@@ -1,5 +1,8 @@
 //! エージェントの種類と状態、デーモンを起動し直したときに戻すための書き出し
-use std::path::PathBuf;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -115,6 +118,42 @@ pub fn load(saved: &str) -> Vec<Saved> {
         .collect()
 }
 
+/// cwd が属するリポジトリで今チェックアウトしているブランチ。ブランチでなければコミットの頭7桁。
+/// 描き直しのたびに呼べるよう、git を起動せず .git/HEAD を読む
+pub fn branch_of(cwd: &Path) -> Option<String> {
+    let dot_git = cwd
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|g| g.exists())?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // worktree や submodule では .git は「gitdir: 本当の置き場所」と書かれたファイル
+        let pointer = fs::read_to_string(&dot_git).ok()?;
+        let dir = pointer.strip_prefix("gitdir:")?.trim();
+        dot_git.parent()?.join(dir)
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(branch) => Some(branch.to_owned()),
+        None => Some(head.chars().take(7).collect()),
+    }
+}
+
+/// エージェントが端末に付けたタイトルから、先頭の状態の印（Claude Code の ✳ やスピナー）を除いた題
+pub fn topic(title: &str) -> &str {
+    let title = title.trim();
+    match title.split_once(' ') {
+        Some((mark, rest))
+            if mark.chars().count() == 1 && !mark.chars().all(char::is_alphanumeric) =>
+        {
+            rest.trim()
+        }
+        _ => title,
+    }
+}
+
 /// len 体の並びで、current から step 個先。端まで行ったら反対側に回る
 pub fn neighbor(len: usize, current: usize, step: isize) -> usize {
     if len == 0 {
@@ -165,6 +204,38 @@ mod tests {
         assert_eq!(Status::Working.after("stop", true), Status::Idle);
         assert_eq!(Status::Working.after("stop", false), Status::Done);
         assert_eq!(Status::Blocked.after("end", false), Status::Blocked);
+    }
+
+    #[test]
+    fn 題は先頭の状態の印を除く() {
+        assert_eq!(topic("✳ Fix login"), "Fix login");
+        assert_eq!(topic("⠐ ログを直す"), "ログを直す");
+        assert_eq!(topic("Claude Code"), "Claude Code");
+        assert_eq!(topic("a b"), "a b");
+    }
+
+    #[test]
+    fn ブランチはworktreeの中でも読める() {
+        let root = std::env::temp_dir().join(format!("flock-branch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::create_dir_all(root.join("repo/sub")).unwrap();
+        fs::write(root.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(root.join("repo/.git/worktrees/wt")).unwrap();
+        fs::write(
+            root.join("repo/.git/worktrees/wt/HEAD"),
+            "0123456789abcdef\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("wt")).unwrap();
+        fs::write(root.join("wt/.git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        let main = branch_of(&root.join("repo/sub"));
+        let wt = branch_of(&root.join("wt"));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            (main.as_deref(), wt.as_deref()),
+            (Some("main"), Some("0123456"))
+        );
     }
 
     #[test]

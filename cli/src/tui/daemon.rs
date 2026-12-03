@@ -159,9 +159,29 @@ struct Agent {
     session: Option<String>,
     started: Instant,
     log: Log,
+    /// 今のブランチ。リポジトリの外なら None
+    branch: Option<String>,
 }
 
 impl Agent {
+    /// 一覧に出す名前。今のブランチ（リポジトリの外ならフォルダ名）
+    fn label(&self) -> &str {
+        self.branch.as_deref().unwrap_or(&self.name)
+    }
+
+    /// 一覧で名前の後に出す、会話の題。まだ付いていなければエージェントの種類
+    fn topic(&self) -> &str {
+        match agents::topic(self.term.title()) {
+            "" => self.kind.label(),
+            topic => topic,
+        }
+    }
+
+    /// エージェントがブランチを切り替えることもあるので、報告が届くたびに読み直す
+    fn read_branch(&mut self) {
+        self.branch = agents::branch_of(&self.cwd);
+    }
+
     fn saved(&self) -> Saved {
         Saved {
             name: self.name.clone(),
@@ -485,6 +505,7 @@ impl Daemon {
         let (rows, cols) = term_size(self.size);
         let command = kind.command(&self.claude, session.as_deref());
         let term = Term::spawn(id, &command, &cwd, rows, cols, self.events.clone())?;
+        let branch = agents::branch_of(&cwd);
         self.agents.push(Agent {
             term,
             name,
@@ -494,6 +515,7 @@ impl Daemon {
             session,
             started: Instant::now(),
             log: Log::default(),
+            branch,
         });
         self.save();
         Ok(())
@@ -502,6 +524,7 @@ impl Daemon {
     fn select(&mut self, index: usize) {
         if index < self.agents.len() {
             self.active = index;
+            self.agents[index].read_branch();
             self.log_scroll = None;
             self.seen();
             // diff を出したまま移ったら、移った先の diff に替える
@@ -783,6 +806,7 @@ impl Daemon {
         agent
             .log
             .record(&report.state, &report.time, &report.file, &report.summary);
+        agent.read_branch();
         let id = agent.term.id;
         if !report.session.is_empty() && agent.session.as_deref() != Some(&report.session) {
             agent.session = Some(report.session);
@@ -934,7 +958,7 @@ impl Daemon {
                 .agents
                 .iter()
                 .find(|a| a.term.id == d.agent)
-                .map(|a| a.name.as_str())
+                .map(|a| a.label())
                 .unwrap_or_default();
             (d, name)
         });
@@ -1057,9 +1081,9 @@ impl List<'_> {
                 Span::raw(format!(" {:>2} ", i + 1)),
                 Span::styled(icon, color),
                 Span::raw(" "),
-                Span::styled(agent.name.as_str(), Modifier::BOLD),
-                Span::raw(" "),
-                Span::styled(agent.term.title(), Modifier::DIM),
+                Span::styled(agent.label(), Modifier::BOLD),
+                Span::raw("  "),
+                Span::styled(agent.topic(), Modifier::DIM),
             ]);
             let style = if i == self.active {
                 selected
@@ -1163,7 +1187,7 @@ impl List<'_> {
         }
         let agent = self.agents.get(self.active);
         let title = match agent {
-            Some(agent) => format!(" Log: {} ", agent.name),
+            Some(agent) => format!(" Log: {} ", agent.label()),
             None => " Log ".to_owned(),
         };
         let block = Block::bordered().title(title.bold());
