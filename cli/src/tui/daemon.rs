@@ -25,6 +25,7 @@ use super::{
     agents::{self, Kind, Saved, Status},
     create_socket_dir,
     proto::{self, Reply, Request},
+    resume::{self, Action, Conversation, Resume},
     saved_path, socket_path,
     term::{self, Term},
 };
@@ -39,6 +40,8 @@ pub enum Event {
     Request(u64, Request),
     /// クライアントとの接続が切れた
     Gone(u64),
+    /// Resume で選ぶ、最近の会話を読み終えた
+    History(Vec<Conversation>),
 }
 
 struct Client {
@@ -125,8 +128,10 @@ const QUICK_EXIT: Duration = Duration::from_secs(5);
 /// working のアイコンをこの順に回す
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN: Duration = Duration::from_millis(100);
-const HINT: &str = "Alt+j/k move · Alt+n new · Alt+q detach";
+const HINT: &str = "Alt+j/k move  n new  r resume  q detach";
 const NEW_LABEL: &str = "＋ new";
+/// ＋ new の選択肢で、エージェントの種類の後に出す、過去の会話を再開する選択肢
+const RESUME_LABEL: &str = "Resume";
 
 /// デーモンが動かしているエージェント1体
 struct Agent {
@@ -168,6 +173,8 @@ struct Daemon {
     cwd: PathBuf,
     /// Alt+n で開いた、起動するエージェントの選択肢。選んでいる位置
     menu: Option<usize>,
+    /// 開いている Resume の画面
+    resume: Option<Resume>,
     /// 一覧の下に出す、起動できなかったときの文言
     notice: Option<String>,
     /// エージェントの並びの書き出し先。テストでは書き出さない
@@ -255,6 +262,7 @@ impl Daemon {
             size: (24, 80),
             cwd: PathBuf::from("/"),
             menu: None,
+            resume: None,
             notice: None,
             saved_path,
             saved: String::new(),
@@ -288,6 +296,11 @@ impl Daemon {
                 }
             }
             Event::Request(..) => {}
+            Event::History(conversations) => {
+                if let Some(resume) = &mut self.resume {
+                    resume.loaded(conversations);
+                }
+            }
             Event::Gone(id) => {
                 if self.client.as_ref().is_some_and(|c| c.id == id) {
                     self.client = None;
@@ -357,10 +370,16 @@ impl Daemon {
                 match key {
                     'j' => self.select(agents::neighbor(self.agents.len(), self.active, 1)),
                     'k' => self.select(agents::neighbor(self.agents.len(), self.active, -1)),
-                    'n' => self.menu = if self.menu.is_some() { None } else { Some(0) },
+                    'n' => {
+                        self.resume = None;
+                        self.menu = if self.menu.is_some() { None } else { Some(0) };
+                    }
+                    'r' if self.resume.is_some() => self.resume = None,
+                    'r' => self.open_resume(),
                     _ => {}
                 }
             }
+            Request::Input(bytes) if self.resume.is_some() => self.resume_keys(&bytes),
             Request::Input(bytes) if self.menu.is_some() => self.menu_keys(&bytes),
             Request::Input(bytes) => {
                 if let Some(agent) = self.agents.get_mut(self.active) {
@@ -438,7 +457,8 @@ impl Daemon {
     /// 選択肢を開いている間のキー。速く打つと複数のキーが一度に届くので、先頭から1つずつ読む。
     /// 選択肢を閉じた後の残りはエージェントへ渡す
     fn menu_keys(&mut self, mut bytes: &[u8]) {
-        let last = Kind::ALL.len() - 1;
+        // エージェントの種類の後に Resume が並ぶ
+        let last = Kind::ALL.len();
         while let Some(index) = self.menu {
             let len = match bytes {
                 [] => return,
@@ -460,10 +480,16 @@ impl Daemon {
                 }
                 [b'\r' | b'\n', ..] => {
                     self.menu = None;
-                    let cwd = self.cwd.clone();
-                    match self.spawn(Kind::ALL[index], name_of(&cwd), cwd, None) {
-                        Ok(()) => self.select(self.agents.len() - 1),
-                        Err(e) => self.notice = Some(e),
+                    match Kind::ALL.get(index) {
+                        Some(kind) => {
+                            let cwd = self.cwd.clone();
+                            self.start(*kind, name_of(&cwd), cwd, None);
+                        }
+                        // 残りのキーは Resume の絞り込みに使う
+                        None => {
+                            self.open_resume();
+                            return self.resume_keys(&bytes[1..]);
+                        }
                     }
                     1
                 }
@@ -480,6 +506,37 @@ impl Daemon {
         if let Some(agent) = self.agents.get_mut(self.active) {
             if !bytes.is_empty() {
                 agent.term.write(bytes);
+            }
+        }
+    }
+
+    /// 一覧から起動して、そのエージェントを映す。起動できなければ一覧の下に知らせる
+    fn start(&mut self, kind: Kind, name: String, cwd: PathBuf, session: Option<String>) {
+        match self.spawn(kind, name, cwd, session) {
+            Ok(()) => self.select(self.agents.len() - 1),
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    fn open_resume(&mut self) {
+        self.menu = None;
+        self.resume = Some(Resume::default());
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let _ = events.send(Event::History(resume::load()));
+        });
+    }
+
+    fn resume_keys(&mut self, bytes: &[u8]) {
+        let Some(resume) = &mut self.resume else {
+            return;
+        };
+        match resume.keys(bytes) {
+            Action::None => {}
+            Action::Close => self.resume = None,
+            Action::Open(c) => {
+                self.resume = None;
+                self.start(c.kind, c.name(), c.cwd, Some(c.session));
             }
         }
     }
@@ -619,6 +676,7 @@ impl Daemon {
                 screen.modes = Some(modes);
             }
         }
+        let resume = self.resume.as_ref();
         let list = List {
             agents: &self.agents,
             active: self.active,
@@ -634,6 +692,9 @@ impl Daemon {
                 return;
             };
             let area = Rect::new(width, 0, area.width - width, area.height);
+            if let Some(resume) = resume {
+                return resume.draw(frame, area);
+            }
             term::draw(term.screen(), area, frame.buffer_mut());
             let vt = term.screen();
             // 選択肢を開いている間はキーが選択肢に行くので、エージェントのカーソルは出さない
@@ -708,9 +769,10 @@ impl List<'_> {
         rows.push((Line::default(), Style::new()));
         rows.push((Line::from(NEW_LABEL.bold()), Style::new()));
         if let Some(chosen) = self.menu {
-            for (i, kind) in Kind::ALL.iter().enumerate() {
+            let labels = Kind::ALL.iter().map(|k| k.label()).chain([RESUME_LABEL]);
+            for (i, label) in labels.enumerate() {
                 let style = if i == chosen { selected } else { Style::new() };
-                rows.push((Line::raw(format!("    {}", kind.label())), style));
+                rows.push((Line::raw(format!("    {label}")), style));
             }
         }
         if let Some(notice) = self.notice {
@@ -725,7 +787,7 @@ impl List<'_> {
         frame.render_widget(block, boxed);
         // 入りきらないときは、選んでいる行（選択肢を開いていれば選択肢の最後）が見えるところまで送る
         let target = if self.menu.is_some() {
-            self.agents.len() + 1 + Kind::ALL.len()
+            self.agents.len() + 2 + Kind::ALL.len()
         } else {
             self.active
         };

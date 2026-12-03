@@ -7,7 +7,7 @@ pub enum Input {
 }
 
 /// flock が受け持つ Alt キー。端末は Alt+文字 を ESC と文字の2バイトで送る
-const KEYS: &[u8] = b"qjkn";
+const KEYS: &[u8] = b"qjknr";
 
 pub fn split(bytes: &[u8]) -> Vec<Input> {
     let mut inputs = Vec::new();

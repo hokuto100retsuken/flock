@@ -4,6 +4,7 @@ mod client;
 mod daemon;
 mod input;
 mod proto;
+mod resume;
 mod term;
 
 use std::{

@@ -17,21 +17,18 @@ use crate::{home, hook::Local, Result};
 const LIMIT: usize = 50;
 
 #[derive(Debug, PartialEq)]
-struct Entry {
-    agent: &'static str,
-    id: String,
+pub struct Entry {
+    /// claude か agy
+    pub agent: &'static str,
+    pub id: String,
     /// UNIX 時刻（秒）
-    updated: i64,
-    cwd: String,
-    title: String,
+    pub updated: i64,
+    pub cwd: String,
+    pub title: String,
 }
 
 pub fn run() -> Result {
-    let mut entries = claude(&home().join(".claude/projects"));
-    entries.extend(antigravity(&home().join(".gemini/antigravity-cli/conversation_summaries.db")));
-    // 消した worktree などのフォルダでは再開するタブが開けない
-    entries.retain(|e| Path::new(&e.cwd).is_dir());
-    let out: String = newest(entries)
+    let out: String = recent()
         .iter()
         .map(|e| line(e, &Local::at(e.updated as libc::time_t).date_clock()) + "\n")
         .collect();
@@ -44,6 +41,15 @@ pub fn run() -> Result {
 fn line(e: &Entry, updated: &str) -> String {
     let title = e.title.replace(['\t', '\n', '\r'], " ");
     format!("{}\t{}\t{updated}\t{}\t{}", e.agent, e.id, e.cwd, title.trim())
+}
+
+/// 最近の会話を新しい順に
+pub fn recent() -> Vec<Entry> {
+    let mut entries = claude(&home().join(".claude/projects"));
+    entries.extend(antigravity(&home().join(".gemini/antigravity-cli/conversation_summaries.db")));
+    // 消した worktree などのフォルダでは再開するタブが開けない
+    entries.retain(|e| Path::new(&e.cwd).is_dir());
+    newest(entries)
 }
 
 fn newest(mut entries: Vec<Entry>) -> Vec<Entry> {
