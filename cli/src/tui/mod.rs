@@ -2,6 +2,7 @@
 mod agents;
 mod client;
 mod daemon;
+mod diff;
 mod input;
 mod log;
 mod proto;

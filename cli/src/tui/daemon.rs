@@ -24,6 +24,7 @@ use ratatui::{
 use super::{
     agents::{self, Kind, Saved, Status},
     create_socket_dir,
+    diff::{self, Diff},
     input::{self, Key, Mouse, Piece},
     log::Log,
     proto::{self, Reply, Request},
@@ -46,6 +47,8 @@ pub enum Event {
     Gone(u64),
     /// Resume で選ぶ、最近の会話を読み終えた
     History(Vec<Conversation>),
+    /// diff を読み終えた。どのエージェントのものか
+    Diff(u32, Result<Vec<String>>),
     /// 新しいエージェントのための worktree を用意し終えた
     /// 最後は作るよう頼んだ時刻
     Worktree(Kind, String, Result<PathBuf>, Instant),
@@ -137,7 +140,10 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const SPIN: Duration = Duration::from_millis(100);
 /// ホイール1回で動かす行数
 const WHEEL_LINES: isize = 3;
-const HINT: &str = "Alt+j/k·n new·r resume·g log·q detach";
+const HINT: [&str; 2] = [
+    "Alt+j/k move · n new · r resume",
+    "Alt+d diff · g log · q detach",
+];
 const NEW_LABEL: &str = "＋ new";
 /// ＋ new の選択肢で、エージェントの種類の後に出す、過去の会話を再開する選択肢
 const RESUME_LABEL: &str = "Resume";
@@ -198,6 +204,8 @@ struct Daemon {
     creating: Vec<String>,
     /// 最後にエージェントへ打った時刻
     typed: Instant,
+    /// 右側に出している diff
+    diff: Option<Diff>,
     /// 一覧の下に出す、起動できなかったときの文言
     notice: Option<String>,
     /// エージェントの並びの書き出し先。テストでは書き出さない
@@ -287,6 +295,7 @@ impl Daemon {
             menu: None,
             branch: None,
             resume: None,
+            diff: None,
             show_log: true,
             log_scroll: None,
             layout: Layout::default(),
@@ -338,6 +347,11 @@ impl Daemon {
                     }
                 } else {
                     self.start(kind, branch, path, None);
+                }
+            }
+            Event::Diff(agent, lines) => {
+                if let Some(diff) = self.diff.as_mut().filter(|d| d.agent == agent) {
+                    diff.loaded(lines);
                 }
             }
             Event::History(conversations) => {
@@ -426,6 +440,8 @@ impl Daemon {
                     'g' => self.show_log = !self.show_log,
                     'r' if self.resume.is_some() => self.resume = None,
                     'r' => self.open_resume(),
+                    'd' if self.diff.is_some() => self.diff = None,
+                    'd' => self.open_diff(),
                     _ => {}
                 }
             }
@@ -488,6 +504,45 @@ impl Daemon {
             self.active = index;
             self.log_scroll = None;
             self.seen();
+            // diff を出したまま移ったら、移った先の diff に替える
+            if self.diff.is_some() {
+                self.open_diff();
+            }
+        }
+    }
+
+    fn open_diff(&mut self) {
+        self.resume = None;
+        let Some(agent) = self.agents.get(self.active) else {
+            return;
+        };
+        self.diff = Some(Diff::new(agent.term.id));
+        self.load_diff();
+    }
+
+    /// 出している diff を読み直す。見ていた位置は保つ
+    fn load_diff(&mut self) {
+        let Some(diff) = &self.diff else {
+            return;
+        };
+        let Some(agent) = self.agents.iter().find(|a| a.term.id == diff.agent) else {
+            return;
+        };
+        let (id, cwd, events) = (diff.agent, agent.cwd.clone(), self.events.clone());
+        // 大きなリポジトリでは時間がかかるので、画面を止めないよう別のスレッドで読む
+        thread::spawn(move || {
+            let _ = events.send(Event::Diff(id, diff::load(&cwd)));
+        });
+    }
+
+    fn diff_keys(&mut self, bytes: &[u8]) {
+        let Some(diff) = &mut self.diff else {
+            return;
+        };
+        match diff.keys(bytes) {
+            diff::Action::None => {}
+            diff::Action::Close => self.diff = None,
+            diff::Action::Reload => self.load_diff(),
         }
     }
 
@@ -499,6 +554,7 @@ impl Daemon {
                 Piece::Bytes(bytes) if self.resume.is_some() => self.resume_keys(bytes),
                 Piece::Bytes(bytes) if self.branch.is_some() => self.branch_keys(bytes),
                 Piece::Bytes(bytes) if self.menu.is_some() => self.menu_keys(bytes),
+                Piece::Bytes(bytes) if self.diff.is_some() => self.diff_keys(bytes),
                 Piece::Bytes(bytes) => self.type_to_agent(bytes),
             }
         }
@@ -545,8 +601,14 @@ impl Daemon {
             }
             return;
         }
-        // Resume を開いている間は、右側はエージェントの画面ではない
+        // Resume や diff を開いている間は、右側はエージェントの画面ではない
         if self.resume.is_some() {
+            return;
+        }
+        if let Some(diff) = &mut self.diff {
+            if let Some(step) = mouse.wheel() {
+                diff.scroll(step * WHEEL_LINES);
+            }
             return;
         }
         let Some(agent) = self.agents.get_mut(self.active) else {
@@ -682,6 +744,7 @@ impl Daemon {
     fn open_resume(&mut self) {
         self.menu = None;
         self.branch = None;
+        self.diff = None;
         self.resume = Some(Resume::default());
         let events = self.events.clone();
         thread::spawn(move || {
@@ -720,9 +783,14 @@ impl Daemon {
         agent
             .log
             .record(&report.state, &report.time, &report.file, &report.summary);
+        let id = agent.term.id;
         if !report.session.is_empty() && agent.session.as_deref() != Some(&report.session) {
             agent.session = Some(report.session);
             self.save();
+        }
+        // ひと区切りついたら、出している diff を新しくする
+        if report.state == "stop" && self.diff.as_ref().is_some_and(|d| d.agent == id) {
+            self.load_diff();
         }
     }
 
@@ -854,6 +922,15 @@ impl Daemon {
             }
         }
         let resume = self.resume.as_ref();
+        let diff = self.diff.as_mut().map(|d| {
+            let name = self
+                .agents
+                .iter()
+                .find(|a| a.term.id == d.agent)
+                .map(|a| a.name.as_str())
+                .unwrap_or_default();
+            (d, name)
+        });
         let list = List {
             agents: &self.agents,
             active: self.active,
@@ -874,6 +951,9 @@ impl Daemon {
             };
             if let Some(resume) = resume {
                 return resume.draw(frame, term_area);
+            }
+            if let Some((diff, name)) = diff {
+                return diff.draw(frame, term_area, name);
             }
             frame.buffer_mut().merge(term_buf);
             let area = term_area;
@@ -1025,7 +1105,7 @@ impl List<'_> {
         }
 
         // ログを出すときは、一覧は要る行数だけ（多くても半分）にして、残りをログに回す
-        let height = area.height.saturating_sub(1);
+        let height = area.height.saturating_sub(HINT.len() as u16);
         let list_height = if self.show_log {
             (rows.len() as u16 + 2)
                 .clamp(5, (height / 2).max(5))
@@ -1059,8 +1139,13 @@ impl List<'_> {
                 layout.clicks.push((row.y, *click));
             }
         }
-        let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        frame.render_widget(Paragraph::new(format!(" {HINT}").dim()), hint);
+        for (i, hint) in HINT.iter().enumerate() {
+            let y = area.y + height + i as u16;
+            if y < area.bottom() {
+                let row = Rect::new(area.x, y, area.width, 1);
+                frame.render_widget(Paragraph::new(format!(" {hint}").dim()), row);
+            }
+        }
         layout
     }
 
