@@ -17,6 +17,24 @@ pub enum Request {
         rows: u16,
         cols: u16,
     },
+    /// flock が受け持つ Alt キー（Alt+q はクライアントが受け持つので来ない）
+    Alt(char),
+    /// エージェントのフックからの報告。agent は起動時に FLOCK_PANE_ID で渡した番号
+    Report(Report),
+}
+
+#[derive(Debug, PartialEq, Default)]
+pub struct Report {
+    pub agent: u32,
+    /// working / blocked / stop / idle / end
+    pub state: String,
+    /// 会話の ID。分からなければ空
+    pub session: String,
+    pub time: String,
+    /// ログの行の詳細を書いたファイル。なければ空
+    pub file: String,
+    /// ログの1行
+    pub summary: String,
 }
 
 /// デーモンからクライアントへ
@@ -86,6 +104,14 @@ impl Request {
             }
             Request::Input(bytes) => write_frame(w, 2, bytes),
             Request::Resize { rows, cols } => write_frame(w, 3, &size_bytes(*rows, *cols)),
+            Request::Alt(c) => write_frame(w, 4, c.to_string().as_bytes()),
+            Request::Report(r) => {
+                // 文字列はどれもタブを含まない。ログの1行はフックがタブを空白に置き換えている
+                let mut payload = r.agent.to_be_bytes().to_vec();
+                let fields = [&r.state, &r.session, &r.time, &r.file, &r.summary];
+                payload.extend_from_slice(fields.map(String::as_str).join("\t").as_bytes());
+                write_frame(w, 5, &payload)
+            }
         }
     }
 
@@ -101,6 +127,27 @@ impl Request {
             3 => {
                 let (rows, cols) = parse_size(&payload)?;
                 Ok(Request::Resize { rows, cols })
+            }
+            4 => String::from_utf8_lossy(&payload)
+                .chars()
+                .next()
+                .map(Request::Alt)
+                .ok_or_else(|| invalid("no key")),
+            5 => {
+                let [a0, a1, a2, a3, ref rest @ ..] = payload[..] else {
+                    return Err(invalid("report too short"));
+                };
+                let rest = String::from_utf8_lossy(rest);
+                let mut fields = rest.splitn(5, '\t').map(str::to_owned);
+                let mut field = || fields.next().unwrap_or_default();
+                Ok(Request::Report(Report {
+                    agent: u32::from_be_bytes([a0, a1, a2, a3]),
+                    state: field(),
+                    session: field(),
+                    time: field(),
+                    file: field(),
+                    summary: field(),
+                }))
             }
             _ => Err(invalid("unknown request")),
         }
@@ -144,6 +191,15 @@ mod tests {
             },
             Request::Input(b"\x1b[A".to_vec()),
             Request::Resize { rows: 300, cols: 2 },
+            Request::Alt('j'),
+            Request::Report(Report {
+                agent: 3,
+                state: "working".into(),
+                session: "abc".into(),
+                time: "12:03".into(),
+                file: String::new(),
+                summary: "Edit main.rs".into(),
+            }),
         ];
         for r in &requests {
             r.write(&mut buf).unwrap();

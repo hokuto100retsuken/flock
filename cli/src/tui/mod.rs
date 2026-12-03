@@ -1,4 +1,5 @@
 //! zellij を使わない flock。デーモンがエージェントの端末を持ち、クライアントが画面を映す
+mod agents;
 mod client;
 mod daemon;
 mod input;
@@ -7,12 +8,31 @@ mod term;
 
 use std::{
     env, fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::UnixStream,
+    },
     path::PathBuf,
+    time::Duration,
 };
 
 pub use client::run as client;
 pub use daemon::run as daemon;
+pub use proto::Report;
+
+/// エージェントのフックから、デーモンへ状態を報告する。フックを止めないよう、失敗は無視する
+pub fn report(report: Report) {
+    let Ok(mut stream) = UnixStream::connect(socket_path()) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = proto::Request::Report(report).write(&mut stream);
+}
+
+/// エージェントの並びの書き出し先。デーモンを起動し直したときに、この並びで会話の続きから戻す
+fn saved_path() -> PathBuf {
+    crate::state_dir().join("tui.agents")
+}
 
 /// ソケットのパスは 104 バイトほどまでしか使えないので、XDG の置き場所ではなく /tmp に置く。
 /// FLOCK_SOCKET で差し替えられる

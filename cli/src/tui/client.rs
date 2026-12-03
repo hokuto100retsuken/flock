@@ -19,7 +19,7 @@ use super::{
     create_socket_dir,
     input::{self, Input},
     proto::{Reply, Request},
-    socket_path,
+    saved_path, socket_path,
 };
 use crate::{state_dir, Result};
 
@@ -35,9 +35,19 @@ static LEFT: AtomicBool = AtomicBool::new(false);
 /// Alt+q で切り離した。デーモンからの返事を待たずに読み取りを止めるので、接続が切れたのと見分けるために使う
 static DETACHED: AtomicBool = AtomicBool::new(false);
 
-pub fn run() -> Result {
+/// fresh なら、前回のエージェントを戻さずに1体だけで始める
+pub fn run(fresh: bool) -> Result {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("flock tui must be run in a terminal".into());
+    }
+    if fresh {
+        if UnixStream::connect(socket_path()).is_ok() {
+            return Err("flock tui is running; quit all its agents before starting fresh".into());
+        }
+        let saved = saved_path();
+        if saved.exists() {
+            fs::remove_file(&saved).map_err(|e| format!("{}: {e}", saved.display()))?;
+        }
     }
     let (cols, rows) =
         terminal::size().map_err(|e| format!("cannot get the terminal size: {e}"))?;
@@ -80,7 +90,7 @@ pub fn run() -> Result {
                         return;
                     }
                     Input::Alt(c) => {
-                        let _ = send(&input, &Request::Input(vec![0x1b, c as u8]));
+                        let _ = send(&input, &Request::Alt(c));
                     }
                     // 送れなかった入力は捨てる。接続が切れていれば読み取り側が終える
                     Input::Bytes(bytes) => {

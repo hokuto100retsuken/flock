@@ -6,6 +6,7 @@ use std::{
     path::Path,
     sync::mpsc::{sync_channel, SyncSender},
     thread,
+    time::{Duration, Instant},
 };
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -24,7 +25,7 @@ const INPUTS: usize = 1024;
 
 pub struct Term {
     pub id: u32,
-    parser: vt100::Parser<Replies>,
+    parser: vt100::Parser<Notes>,
     master: Box<dyn MasterPty + Send>,
     /// エージェントへの入力。読まないエージェントでデーモンが止まらないよう、書くのは別のスレッド
     input: SyncSender<Vec<u8>>,
@@ -59,8 +60,11 @@ impl Term {
         builder.cwd(cwd);
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
-        // どのエージェントからの報告かを見分ける番号。フックが報告に付ける
+        // どのエージェントからの報告かを見分ける番号と、報告の送り先。フックが使う
         builder.env("FLOCK_PANE_ID", id.to_string());
+        if let Ok(socket) = std::path::absolute(super::socket_path()) {
+            builder.env("FLOCK_SOCKET", socket);
+        }
         // zellij の中から起動されたときに、フックが zellij へ送らないようにする
         for var in ["ZELLIJ", "ZELLIJ_PANE_ID", "ZELLIJ_SESSION_NAME"] {
             builder.env_remove(var);
@@ -107,7 +111,7 @@ impl Term {
                 nonzero(rows),
                 nonzero(cols),
                 SCROLLBACK,
-                Replies::default(),
+                Notes::default(),
             ),
             master: pair.master,
             input,
@@ -118,7 +122,7 @@ impl Term {
     /// 出力を画面に反映する。エージェントが端末に問い合わせていれば答える
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
-        let replies = std::mem::take(&mut self.parser.callbacks_mut().0);
+        let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
         if !replies.is_empty() {
             self.write(&replies);
         }
@@ -152,8 +156,25 @@ impl Term {
         self.parser.screen()
     }
 
+    /// エージェントが付けたウィンドウのタイトル
+    pub fn title(&self) -> &str {
+        &self.parser.callbacks().title
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
+    }
+
+    /// 端末が閉じた後に、エージェントが正常に終わったか。閉じてもすぐには終わっていないことがあるので少し待つ
+    pub fn exited_ok(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => return false,
+            }
+        }
     }
 }
 
@@ -166,11 +187,18 @@ fn nonzero(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
-/// エージェントから端末への問い合わせに返す答え。本物の端末の代わりに flock が答える
 #[derive(Default)]
-struct Replies(Vec<u8>);
+struct Notes {
+    /// エージェントから端末への問い合わせに返す答え。本物の端末の代わりに flock が答える
+    replies: Vec<u8>,
+    title: String,
+}
 
-impl vt100::Callbacks for Replies {
+impl vt100::Callbacks for Notes {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = String::from_utf8_lossy(title).into_owned();
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -182,15 +210,15 @@ impl vt100::Callbacks for Replies {
         let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
         match (i1, c, first) {
             // 端末の状態
-            (None, 'n', 5) => self.0.extend_from_slice(b"\x1b[0n"),
+            (None, 'n', 5) => self.replies.extend_from_slice(b"\x1b[0n"),
             // カーソルの位置
             (None, 'n', 6) => {
                 let (row, col) = screen.cursor_position();
-                self.0
+                self.replies
                     .extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
             }
             // 端末の種類。VT220 相当と答える
-            (None, 'c', 0) => self.0.extend_from_slice(b"\x1b[?62;22c"),
+            (None, 'c', 0) => self.replies.extend_from_slice(b"\x1b[?62;22c"),
             _ => {}
         }
     }
@@ -238,8 +266,8 @@ fn color(c: vt100::Color) -> Color {
 mod tests {
     use super::*;
 
-    fn parser(rows: u16, cols: u16) -> vt100::Parser<Replies> {
-        vt100::Parser::new_with_callbacks(nonzero(rows), nonzero(cols), 0, Replies::default())
+    fn parser(rows: u16, cols: u16) -> vt100::Parser<Notes> {
+        vt100::Parser::new_with_callbacks(nonzero(rows), nonzero(cols), 0, Notes::default())
     }
 
     #[test]
@@ -269,6 +297,13 @@ mod tests {
     fn カーソル位置の問い合わせに答える() {
         let mut p = parser(5, 10);
         p.process(b"\x1b[3;4H\x1b[6n");
-        assert_eq!(p.callbacks().0, b"\x1b[3;4R");
+        assert_eq!(p.callbacks().replies, b"\x1b[3;4R");
+    }
+
+    #[test]
+    fn エージェントが付けたタイトルを覚える() {
+        let mut p = parser(1, 4);
+        p.process("\x1b]0;✳ 直す\x07".as_bytes());
+        assert_eq!(p.callbacks().title, "✳ 直す");
     }
 }

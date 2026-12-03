@@ -5,9 +5,9 @@ use std::{
     env, fs,
     io::{self, Write},
     os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc::{sync_channel, SyncSender},
+    sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender},
     thread,
     time::{Duration, Instant},
 };
@@ -15,13 +15,17 @@ use std::{
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Position, Rect},
-    Terminal, TerminalOptions, Viewport,
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Paragraph},
+    Frame, Terminal, TerminalOptions, Viewport,
 };
 
 use super::{
+    agents::{self, Kind, Saved, Status},
     create_socket_dir,
-    proto::{Reply, Request},
-    socket_path,
+    proto::{self, Reply, Request},
+    saved_path, socket_path,
     term::{self, Term},
 };
 use crate::Result;
@@ -113,18 +117,62 @@ const EVENTS: usize = 64;
 const FRAME: Duration = Duration::from_millis(16);
 /// クライアントへの書き込みを待つ時間。読まなくなったクライアントでデーモンが止まらないよう、超えたら切り離す
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// 左の一覧の幅。端末が狭いときは幅の 1/3 まで縮める
+const LIST_WIDTH: u16 = 32;
+/// working のアイコンをこの順に回す
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPIN: Duration = Duration::from_millis(100);
+const HINT: &str = "Alt+j/k move · Alt+n new · Alt+q detach";
+const NEW_LABEL: &str = "＋ new";
+
+/// デーモンが動かしているエージェント1体
+struct Agent {
+    term: Term,
+    name: String,
+    cwd: PathBuf,
+    kind: Kind,
+    status: Status,
+    /// 会話の ID。フックが報告してくるまでは分からない
+    session: Option<String>,
+}
+
+impl Agent {
+    fn saved(&self) -> Saved {
+        Saved {
+            name: self.name.clone(),
+            cwd: self.cwd.clone(),
+            kind: self.kind,
+            session: self.session.clone(),
+        }
+    }
+}
 
 struct Daemon {
     events: SyncSender<Event>,
-    /// 起動するエージェントのコマンド
-    command: Vec<String>,
-    terms: Vec<Term>,
+    /// Claude Code を起動するコマンド
+    claude: Vec<String>,
+    agents: Vec<Agent>,
     active: usize,
     next_term: u32,
     client: Option<Client>,
-    /// つないできたが、まだ Hello を送ってきていない接続
+    /// つないできたが、まだ Hello を送ってきていない接続。フックの報告もここから届く
     pending: Vec<(u64, UnixStream)>,
     next_client: u64,
+    /// クライアントの端末の大きさ（行、列）
+    size: (u16, u16),
+    /// クライアントが起動されたフォルダ。新しいエージェントはここで起動する
+    cwd: PathBuf,
+    /// Alt+n で開いた、起動するエージェントの選択肢。選んでいる位置
+    menu: Option<usize>,
+    /// 一覧の下に出す、起動できなかったときの文言
+    notice: Option<String>,
+    /// エージェントの並びの書き出し先。テストでは書き出さない
+    saved_path: Option<PathBuf>,
+    /// 最後に書き出した中身。変わったときだけ書き出す
+    saved: String,
+    /// 異常終了したエージェント。次に起動したときに戻すので、書き出しに残す
+    lost: Vec<Saved>,
+    started: Instant,
     done: bool,
 }
 
@@ -152,9 +200,24 @@ pub fn run() -> Result {
             }
         }
     });
-    let mut daemon = Daemon::new(events, command());
-    while let Ok(event) = received.recv() {
-        daemon.handle(event);
+    let mut daemon = Daemon::new(events, claude(), Some(saved_path()));
+    loop {
+        // working のアイコンを回す間は、イベントがなくても描き直す
+        let event = if daemon.spinning() {
+            match received.recv_timeout(SPIN) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match received.recv() {
+                Ok(event) => Some(event),
+                Err(_) => break,
+            }
+        };
+        if let Some(event) = event {
+            daemon.handle(event);
+        }
         // 続けて届いたイベントはまとめて反映してから1回だけ描く。出力が途切れなくても FRAME ごとに描く
         let deadline = Instant::now() + FRAME;
         while Instant::now() < deadline {
@@ -173,29 +236,43 @@ pub fn run() -> Result {
 }
 
 impl Daemon {
-    fn new(events: SyncSender<Event>, command: Vec<String>) -> Daemon {
+    fn new(events: SyncSender<Event>, claude: Vec<String>, saved_path: Option<PathBuf>) -> Daemon {
         Daemon {
             events,
-            command,
-            terms: Vec::new(),
+            claude,
+            agents: Vec::new(),
             active: 0,
             next_term: 1,
             client: None,
             pending: Vec::new(),
             next_client: 1,
+            size: (24, 80),
+            cwd: PathBuf::from("/"),
+            menu: None,
+            notice: None,
+            saved_path,
+            saved: String::new(),
+            lost: Vec::new(),
+            started: Instant::now(),
             done: false,
         }
+    }
+
+    fn spinning(&self) -> bool {
+        self.client.is_some() && self.agents.iter().any(|a| a.status == Status::Working)
     }
 
     fn handle(&mut self, event: Event) {
         match event {
             Event::Output(id, bytes) => {
-                if let Some(term) = self.terms.iter_mut().find(|t| t.id == id) {
-                    term.process(&bytes);
+                if let Some(agent) = self.agents.iter_mut().find(|a| a.term.id == id) {
+                    agent.term.process(&bytes);
                 }
             }
             Event::Closed(id) => self.close(id),
             Event::Attach(stream) => self.attach(stream),
+            // フックはつないで報告を1件送るだけで、Hello を送らない
+            Event::Request(_, Request::Report(report)) => self.report(report),
             Event::Request(id, request) if self.client.as_ref().is_some_and(|c| c.id == id) => {
                 self.request(request)
             }
@@ -260,47 +337,189 @@ impl Daemon {
     fn request(&mut self, request: Request) {
         match request {
             Request::Hello { rows, cols, cwd } => {
-                if self.terms.is_empty() {
-                    self.spawn(&cwd, rows, cols);
+                self.size = (rows, cols);
+                self.cwd = PathBuf::from(cwd);
+                if self.agents.is_empty() {
+                    self.restore();
                 }
                 self.resize(rows, cols);
+                self.seen();
             }
             Request::Resize { rows, cols } => self.resize(rows, cols),
-            Request::Input(bytes) => {
-                if let Some(term) = self.terms.get_mut(self.active) {
-                    term.write(&bytes);
+            Request::Alt(key) => {
+                self.notice = None;
+                match key {
+                    'j' => self.select(agents::neighbor(self.agents.len(), self.active, 1)),
+                    'k' => self.select(agents::neighbor(self.agents.len(), self.active, -1)),
+                    'n' => self.menu = if self.menu.is_some() { None } else { Some(0) },
+                    _ => {}
                 }
             }
+            Request::Input(bytes) if self.menu.is_some() => self.menu_keys(&bytes),
+            Request::Input(bytes) => {
+                if let Some(agent) = self.agents.get_mut(self.active) {
+                    agent.term.write(&bytes);
+                }
+            }
+            Request::Report(report) => self.report(report),
         }
     }
 
-    fn spawn(&mut self, cwd: &str, rows: u16, cols: u16) {
-        let id = self.next_term;
-        self.next_term += 1;
-        match Term::spawn(
-            id,
-            &self.command,
-            &PathBuf::from(cwd),
-            rows,
-            cols,
-            self.events.clone(),
-        ) {
-            Ok(term) => {
-                self.terms.push(term);
-                self.active = self.terms.len() - 1;
+    /// 前回のエージェントを会話の続きから起動し直す。戻すものがなければ Claude Code を1体起動する
+    fn restore(&mut self) {
+        let saved = self
+            .saved_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|s| agents::load(&s))
+            .unwrap_or_default();
+        for agent in saved {
+            if let Err(e) = self.spawn(agent.kind, agent.name, agent.cwd, agent.session) {
+                eprintln!("flock: cannot restore an agent: {e}");
             }
-            Err(e) => {
+        }
+        if self.agents.is_empty() {
+            let cwd = self.cwd.clone();
+            if let Err(e) = self.spawn(Kind::Claude, name_of(&cwd), cwd, None) {
                 if let Some(mut client) = self.client.take() {
                     let _ = Reply::Error(e).write(&mut client.stream);
                 }
                 self.done = true;
             }
         }
+        self.active = 0;
+    }
+
+    fn spawn(&mut self, kind: Kind, name: String, cwd: PathBuf, session: Option<String>) -> Result {
+        let id = self.next_term;
+        self.next_term += 1;
+        let (rows, cols) = term_size(self.size);
+        let command = kind.command(&self.claude, session.as_deref());
+        let term = Term::spawn(id, &command, &cwd, rows, cols, self.events.clone())?;
+        self.agents.push(Agent {
+            term,
+            name,
+            cwd,
+            kind,
+            status: Status::Idle,
+            session,
+        });
+        self.save();
+        Ok(())
+    }
+
+    fn select(&mut self, index: usize) {
+        if index < self.agents.len() {
+            self.active = index;
+            self.seen();
+        }
+    }
+
+    /// 映しているエージェントの「見ていない間に終わった」を消す
+    fn seen(&mut self) {
+        if let Some(agent) = self.agents.get_mut(self.active) {
+            if agent.status == Status::Done {
+                agent.status = Status::Idle;
+            }
+        }
+    }
+
+    /// 選択肢を開いている間のキー。速く打つと複数のキーが一度に届くので、先頭から1つずつ読む。
+    /// 選択肢を閉じた後の残りはエージェントへ渡す
+    fn menu_keys(&mut self, mut bytes: &[u8]) {
+        let last = Kind::ALL.len() - 1;
+        while let Some(index) = self.menu {
+            let len = match bytes {
+                [] => return,
+                [0x1b, b'[' | b'O', b'A', ..] => {
+                    self.menu = Some(index.saturating_sub(1));
+                    3
+                }
+                [0x1b, b'[' | b'O', b'B', ..] => {
+                    self.menu = Some((index + 1).min(last));
+                    3
+                }
+                [b'k', ..] => {
+                    self.menu = Some(index.saturating_sub(1));
+                    1
+                }
+                [b'j', ..] => {
+                    self.menu = Some((index + 1).min(last));
+                    1
+                }
+                [b'\r' | b'\n', ..] => {
+                    self.menu = None;
+                    let cwd = self.cwd.clone();
+                    match self.spawn(Kind::ALL[index], name_of(&cwd), cwd, None) {
+                        Ok(()) => self.select(self.agents.len() - 1),
+                        Err(e) => self.notice = Some(e),
+                    }
+                    1
+                }
+                [0x1b] | [b'q', ..] => {
+                    self.menu = None;
+                    1
+                }
+                _ => 1,
+            };
+            bytes = &bytes[len..];
+        }
+        if let Some(agent) = self.agents.get_mut(self.active) {
+            if !bytes.is_empty() {
+                agent.term.write(bytes);
+            }
+        }
+    }
+
+    fn report(&mut self, report: proto::Report) {
+        let viewing = self.client.is_some();
+        let active = self.active;
+        let Some((index, agent)) = self
+            .agents
+            .iter_mut()
+            .enumerate()
+            .find(|(_, a)| a.term.id == report.agent)
+        else {
+            return;
+        };
+        agent.status = agent
+            .status
+            .after(&report.state, viewing && index == active);
+        if !report.session.is_empty() && agent.session.as_deref() != Some(&report.session) {
+            agent.session = Some(report.session);
+            self.save();
+        }
+    }
+
+    /// エージェントの並びを書き出す。デーモンが落ちても、次に起動したときに会話の続きから戻せる
+    fn save(&mut self) {
+        let Some(path) = &self.saved_path else {
+            return;
+        };
+        let agents: Vec<Saved> = self
+            .agents
+            .iter()
+            .map(Agent::saved)
+            .chain(self.lost.iter().cloned())
+            .collect();
+        let saved = agents::save(&agents);
+        if saved == self.saved {
+            return;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        match fs::write(path, &saved) {
+            Ok(()) => self.saved = saved,
+            Err(e) => eprintln!("flock: {}: {e}", path.display()),
+        }
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
-        for term in &mut self.terms {
-            term.resize(rows, cols);
+        self.size = (rows, cols);
+        let (term_rows, term_cols) = term_size(self.size);
+        for agent in &mut self.agents {
+            agent.term.resize(term_rows, term_cols);
         }
         let Some(client) = &mut self.client else {
             return;
@@ -322,15 +541,21 @@ impl Daemon {
     }
 
     fn close(&mut self, id: u32) {
-        let Some(index) = self.terms.iter().position(|t| t.id == id) else {
+        let Some(index) = self.agents.iter().position(|a| a.term.id == id) else {
             return;
         };
-        let mut term = self.terms.remove(index);
-        term.kill();
-        if self.active >= self.terms.len() {
-            self.active = self.terms.len().saturating_sub(1);
+        let mut agent = self.agents.remove(index);
+        // 正常に終えたものは戻さない。落ちたものや、OS の終了で止められたものは次に起動したときに戻す
+        if !agent.term.exited_ok() {
+            self.lost.push(agent.saved());
         }
-        if self.terms.is_empty() {
+        agent.term.kill();
+        if index < self.active || self.active >= self.agents.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.seen();
+        self.save();
+        if self.agents.is_empty() {
             self.exit();
         }
     }
@@ -349,7 +574,7 @@ impl Daemon {
         let Some(screen) = &mut client.screen else {
             return;
         };
-        let term = self.terms.get(self.active);
+        let term = self.agents.get(self.active).map(|a| &a.term);
         let mut out = Vec::new();
         if let Some(term) = term {
             let modes = Modes::of(term.screen());
@@ -358,14 +583,25 @@ impl Daemon {
                 screen.modes = Some(modes);
             }
         }
+        let list = List {
+            agents: &self.agents,
+            active: self.active,
+            menu: self.menu,
+            notice: self.notice.as_deref(),
+            frame: (self.started.elapsed().as_millis() / SPIN.as_millis()) as usize,
+        };
         let drawn = screen.terminal.draw(|frame| {
+            let area = frame.area();
+            let width = list_width(area.width);
+            list.draw(frame, Rect::new(0, 0, width, area.height));
             let Some(term) = term else {
                 return;
             };
-            let area = frame.area();
+            let area = Rect::new(width, 0, area.width - width, area.height);
             term::draw(term.screen(), area, frame.buffer_mut());
             let vt = term.screen();
-            if !vt.hide_cursor() && vt.scrollback() == 0 {
+            // 選択肢を開いている間はキーが選択肢に行くので、エージェントのカーソルは出さない
+            if self.menu.is_none() && !vt.hide_cursor() && vt.scrollback() == 0 {
                 let (row, col) = vt.cursor_position();
                 frame.set_cursor_position(Position::new(area.x + col, area.y + row));
             }
@@ -387,15 +623,97 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        for term in &mut self.terms {
-            term.kill();
+        for agent in &mut self.agents {
+            agent.term.kill();
         }
     }
 }
 
-/// 起動するエージェント。FLOCK_COMMAND があればそれを空白で区切って使う（動作確認用）
-fn command() -> Vec<String> {
-    match env::var("FLOCK_COMMAND") {
+/// 左の一覧。上から、エージェント、空き行、＋ new とその選択肢、起動できなかったときの文言
+struct List<'a> {
+    agents: &'a [Agent],
+    active: usize,
+    menu: Option<usize>,
+    notice: Option<&'a str>,
+    /// working のアイコンの何コマ目か
+    frame: usize,
+}
+
+impl List<'_> {
+    fn draw(&self, frame: &mut Frame, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        // 選んでいる行の背景。lazygit の既定と同じ青
+        let selected = Style::new().bg(Color::Blue);
+        let mut rows: Vec<(Line, Style)> = Vec::new();
+        for (i, agent) in self.agents.iter().enumerate() {
+            let (icon, color) = match agent.status {
+                Status::Working => (SPINNER[self.frame % SPINNER.len()], Color::Cyan),
+                Status::Blocked => ("●", Color::Red),
+                Status::Done => ("✓", Color::Green),
+                Status::Idle => ("○", Color::DarkGray),
+            };
+            let line = Line::from(vec![
+                Span::raw(format!(" {:>2} ", i + 1)),
+                Span::styled(icon, color),
+                Span::raw(" "),
+                Span::styled(agent.name.as_str(), Modifier::BOLD),
+                Span::raw(" "),
+                Span::styled(agent.term.title(), Modifier::DIM),
+            ]);
+            let style = if i == self.active {
+                selected
+            } else {
+                Style::new()
+            };
+            rows.push((line, style));
+        }
+        rows.push((Line::default(), Style::new()));
+        rows.push((Line::from(NEW_LABEL.bold()), Style::new()));
+        if let Some(chosen) = self.menu {
+            for (i, kind) in Kind::ALL.iter().enumerate() {
+                let style = if i == chosen { selected } else { Style::new() };
+                rows.push((Line::raw(format!("    {}", kind.label())), style));
+            }
+        }
+        if let Some(notice) = self.notice {
+            rows.push((Line::from(format!(" {notice}").red()), Style::new()));
+        }
+
+        let boxed = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        let block = Block::bordered()
+            .title(" Agents ".bold())
+            .border_style(Color::Green);
+        let inner = block.inner(boxed);
+        frame.render_widget(block, boxed);
+        for (i, (line, style)) in rows.into_iter().enumerate().take(inner.height as usize) {
+            let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+            frame.render_widget(Paragraph::new(line).style(style), row);
+        }
+        let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        frame.render_widget(Paragraph::new(format!(" {HINT}").dim()), hint);
+    }
+}
+
+fn list_width(cols: u16) -> u16 {
+    LIST_WIDTH.min(cols / 3)
+}
+
+/// エージェントの端末の大きさ。クライアントの端末から左の一覧を除いた分
+fn term_size((rows, cols): (u16, u16)) -> (u16, u16) {
+    (rows, cols - list_width(cols))
+}
+
+fn name_of(cwd: &Path) -> String {
+    cwd.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".into())
+}
+
+/// Claude Code を起動するコマンド。FLOCK_CLAUDE_COMMAND があればそれを空白で区切って使う
+fn claude() -> Vec<String> {
+    match env::var("FLOCK_CLAUDE_COMMAND") {
         Ok(c) if !c.trim().is_empty() => c.split_whitespace().map(String::from).collect(),
         _ => vec!["claude".into()],
     }
@@ -416,7 +734,7 @@ mod tests {
     #[test]
     fn helloを送るまでは今のクライアントを切り離さない() {
         let (events, _received) = sync_channel(EVENTS);
-        let mut daemon = Daemon::new(events, vec!["sleep".into(), "5".into()]);
+        let mut daemon = Daemon::new(events, vec!["sleep".into(), "5".into()], None);
         let (a, mut a_peer) = UnixStream::pair().unwrap();
         daemon.handle(Event::Attach(a));
         daemon.handle(Event::Request(1, hello()));
@@ -426,5 +744,22 @@ mod tests {
         daemon.handle(Event::Request(2, hello()));
         assert_eq!(daemon.client.as_ref().map(|c| c.id), Some(2));
         assert_eq!(Reply::read(&mut a_peer).unwrap(), Reply::Detached);
+    }
+
+    #[test]
+    fn 選択肢には一度に届いた複数のキーを順に効かせる() {
+        let (events, _received) = sync_channel(EVENTS);
+        let mut daemon = Daemon::new(events, vec!["sleep".into(), "5".into()], None);
+        let (a, _a_peer) = UnixStream::pair().unwrap();
+        daemon.handle(Event::Attach(a));
+        daemon.handle(Event::Request(1, hello()));
+        daemon.handle(Event::Request(1, Request::Alt('n')));
+        daemon.handle(Event::Request(
+            1,
+            Request::Input(b"\x1b[B\x1b[A\r".to_vec()),
+        ));
+        assert_eq!(daemon.menu, None);
+        assert_eq!(daemon.agents.len(), 2);
+        assert_eq!(daemon.active, 1);
     }
 }

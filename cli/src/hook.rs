@@ -1,5 +1,6 @@
 //! Claude Code と Antigravity CLI のフックから呼び、このペインの状態をサイドバーへ送る。
-//! zellij の外では何もしない。フックを止めないよう、失敗はすべて無視する
+//! flock tui のエージェントならデーモンへ送る。どちらの中でもなければ何もしない。
+//! フックを止めないよう、失敗はすべて無視する
 use std::{
     env, fs,
     io::{self, Read},
@@ -10,7 +11,7 @@ use std::{
 
 use serde_json::{json, Value};
 
-use crate::{pipe, state_dir};
+use crate::{pipe, state_dir, tui};
 
 /// 詳細のファイルを残す期間
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
@@ -26,9 +27,11 @@ pub fn run(state: &str) {
     } else {
         input
     };
-    let Ok(pane) = env::var("ZELLIJ_PANE_ID") else {
+    let agent = env::var("FLOCK_PANE_ID").ok().and_then(|v| v.parse().ok());
+    let pane = env::var("ZELLIJ_PANE_ID").ok();
+    if agent.is_none() && pane.is_none() {
         return;
-    };
+    }
     let now = Local::now();
     let summary = summary(&input);
     let file = summary
@@ -36,6 +39,19 @@ pub fn run(state: &str) {
         .and_then(|_| write_detail(&input, &now))
         .map(|p| p.display().to_string())
         .unwrap_or_default();
+    if let Some(agent) = agent {
+        return tui::report(tui::Report {
+            agent,
+            state: state.to_owned(),
+            session: str(&input["session_id"]).to_owned(),
+            time: now.clock(),
+            file,
+            summary: summary.unwrap_or_default(),
+        });
+    }
+    let Some(pane) = pane else {
+        return;
+    };
     let mut args = format!("pane={pane},state={state}");
     // 会話の ID。Ctrl+q で終了した後に flock を開き直すと、この会話の続きから起動する
     if let Some(session) = input["session_id"].as_str() {
