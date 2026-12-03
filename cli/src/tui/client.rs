@@ -24,7 +24,7 @@ use super::{
 use crate::{state_dir, Result};
 
 /// 終えるときに端末を元に戻す。エージェントが変えたモードもここで戻す
-const RESTORE: &[u8] = b"\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[?1049l";
+const RESTORE: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[?1049l";
 
 /// raw モードに入る前の端末の設定。シグナルを受けたときにも戻せるよう、静的に持つ
 static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
@@ -179,7 +179,8 @@ impl RawMode {
             };
         }
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[?1049h");
+        // ホイールで遡れるよう、マウスの操作を SGR 形式で報告させる
+        let _ = stdout.write_all(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
         let _ = stdout.flush();
         Ok(RawMode)
     }

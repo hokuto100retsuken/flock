@@ -24,11 +24,12 @@ use ratatui::{
 use super::{
     agents::{self, Kind, Saved, Status},
     create_socket_dir,
+    input::{self, Mouse, Piece},
     log::Log,
     proto::{self, Reply, Request},
     resume::{self, Action, Conversation, Resume},
     saved_path, socket_path,
-    term::{self, Term},
+    term::Term,
 };
 use crate::Result;
 
@@ -129,6 +130,8 @@ const QUICK_EXIT: Duration = Duration::from_secs(5);
 /// working のアイコンをこの順に回す
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN: Duration = Duration::from_millis(100);
+/// ホイール1回で動かす行数
+const WHEEL_LINES: isize = 3;
 const HINT: &str = "Alt+j/k·n new·r resume·g log·q detach";
 const NEW_LABEL: &str = "＋ new";
 /// ＋ new の選択肢で、エージェントの種類の後に出す、過去の会話を再開する選択肢
@@ -177,6 +180,10 @@ struct Daemon {
     menu: Option<usize>,
     /// 一覧の下にログを出す。Alt+g で切り替える
     show_log: bool,
+    /// ログを下から何行遡って見ているか
+    log_scroll: usize,
+    /// 最後に描いた左の列の配置。マウスで押した位置を読むのに使う
+    layout: Layout,
     /// 開いている Resume の画面
     resume: Option<Resume>,
     /// 一覧の下に出す、起動できなかったときの文言
@@ -268,6 +275,8 @@ impl Daemon {
             menu: None,
             resume: None,
             show_log: true,
+            log_scroll: 0,
+            layout: Layout::default(),
             notice: None,
             saved_path,
             saved: String::new(),
@@ -385,13 +394,7 @@ impl Daemon {
                     _ => {}
                 }
             }
-            Request::Input(bytes) if self.resume.is_some() => self.resume_keys(&bytes),
-            Request::Input(bytes) if self.menu.is_some() => self.menu_keys(&bytes),
-            Request::Input(bytes) => {
-                if let Some(agent) = self.agents.get_mut(self.active) {
-                    agent.term.write(&bytes);
-                }
-            }
+            Request::Input(bytes) => self.input(&bytes),
             Request::Report(report) => self.report(report),
         }
     }
@@ -448,7 +451,69 @@ impl Daemon {
     fn select(&mut self, index: usize) {
         if index < self.agents.len() {
             self.active = index;
+            self.log_scroll = 0;
             self.seen();
+        }
+    }
+
+    /// マウスの操作は flock が受け持つ。キーは開いている Resume か選択肢、なければエージェントへ渡す
+    fn input(&mut self, bytes: &[u8]) {
+        for piece in input::mice(bytes) {
+            match piece {
+                Piece::Mouse(mouse) => self.mouse(mouse),
+                Piece::Bytes(bytes) if self.resume.is_some() => self.resume_keys(bytes),
+                Piece::Bytes(bytes) if self.menu.is_some() => self.menu_keys(bytes),
+                Piece::Bytes(bytes) => {
+                    if let Some(agent) = self.agents.get_mut(self.active) {
+                        // 遡っている間に打ったら、打った内容が見えるよう一番下に戻す
+                        agent.term.scroll(-(agent.term.scrolled() as isize));
+                        agent.term.write(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn mouse(&mut self, mouse: Mouse) {
+        let width = self.layout.width;
+        if mouse.col < width {
+            if let Some(step) = mouse.wheel() {
+                if self.layout.log.is_some_and(|top| mouse.row >= top) {
+                    let scroll = self.log_scroll as isize - step * WHEEL_LINES;
+                    self.log_scroll = (scroll.max(0) as usize).min(self.layout.log_max);
+                }
+            } else if mouse.press && mouse.base() == 0 {
+                let click = self.layout.clicks.iter().find(|(row, _)| *row == mouse.row);
+                match click.map(|(_, c)| *c) {
+                    Some(Click::Agent(i)) => self.select(i),
+                    Some(Click::New) => {
+                        self.menu = if self.menu.is_some() { None } else { Some(0) };
+                    }
+                    Some(Click::Choice(i)) => {
+                        self.menu = Some(i);
+                        self.menu_keys(b"\r");
+                    }
+                    None => {}
+                }
+            }
+            return;
+        }
+        // Resume を開いている間は、右側はエージェントの画面ではない
+        if self.resume.is_some() {
+            return;
+        }
+        let Some(agent) = self.agents.get_mut(self.active) else {
+            return;
+        };
+        let mouse = Mouse {
+            col: mouse.col - width,
+            ..mouse
+        };
+        // マウスを使うエージェントには、そのまま渡す
+        if let Some(bytes) = encode_mouse(agent.term.screen(), mouse) {
+            agent.term.write(&bytes);
+        } else if let Some(step) = mouse.wheel() {
+            agent.term.scroll(-step * WHEEL_LINES);
         }
     }
 
@@ -671,6 +736,17 @@ impl Daemon {
     }
 
     fn render(&mut self) {
+        if self.client.as_ref().is_none_or(|c| c.screen.is_none()) {
+            return;
+        }
+        let width = list_width(self.size.1);
+        let (rows, cols) = term_size(self.size);
+        let term_area = Rect::new(width, 0, cols, rows);
+        // 遡っている間の描画は vt100 の画面を書き換えるので、借りる前に描いておく
+        let term_buf = self
+            .agents
+            .get_mut(self.active)
+            .map(|a| a.term.render(term_area));
         let Some(client) = &mut self.client else {
             return;
         };
@@ -693,20 +769,21 @@ impl Daemon {
             menu: self.menu,
             notice: self.notice.as_deref(),
             show_log: self.show_log,
+            log_scroll: self.log_scroll,
             frame: (self.started.elapsed().as_millis() / SPIN.as_millis()) as usize,
         };
+        let mut layout = Layout::default();
         let drawn = screen.terminal.draw(|frame| {
             let area = frame.area();
-            let width = list_width(area.width);
-            list.draw(frame, Rect::new(0, 0, width, area.height));
-            let Some(term) = term else {
+            layout = list.draw(frame, Rect::new(0, 0, width, area.height));
+            let (Some(term), Some(term_buf)) = (term, &term_buf) else {
                 return;
             };
-            let area = Rect::new(width, 0, area.width - width, area.height);
             if let Some(resume) = resume {
-                return resume.draw(frame, area);
+                return resume.draw(frame, term_area);
             }
-            term::draw(term.screen(), area, frame.buffer_mut());
+            frame.buffer_mut().merge(term_buf);
+            let area = term_area;
             let vt = term.screen();
             // 選択肢を開いている間はキーが選択肢に行くので、エージェントのカーソルは出さない
             if self.menu.is_none() && !vt.hide_cursor() && vt.scrollback() == 0 {
@@ -714,6 +791,7 @@ impl Daemon {
                 frame.set_cursor_position(Position::new(area.x + col, area.y + row));
             }
         });
+        self.layout = layout;
         if drawn.is_err() {
             return;
         }
@@ -744,18 +822,44 @@ struct List<'a> {
     menu: Option<usize>,
     notice: Option<&'a str>,
     show_log: bool,
+    log_scroll: usize,
     /// working のアイコンの何コマ目か
     frame: usize,
 }
 
+/// 左の列のどこに何を描いたか
+#[derive(Default)]
+struct Layout {
+    width: u16,
+    /// ログの枠の一番上の行。ログを出していなければ None
+    log: Option<u16>,
+    /// ログを遡れる行数
+    log_max: usize,
+    /// 押せる行と、押したときにすること
+    clicks: Vec<(u16, Click)>,
+}
+
+#[derive(Clone, Copy)]
+enum Click {
+    Agent(usize),
+    New,
+    /// ＋ new の選択肢の何番目か
+    Choice(usize),
+}
+
 impl List<'_> {
-    fn draw(&self, frame: &mut Frame, area: Rect) {
+    fn draw(&self, frame: &mut Frame, area: Rect) -> Layout {
+        let mut layout = Layout {
+            width: area.width,
+            ..Layout::default()
+        };
         if area.width == 0 || area.height == 0 {
-            return;
+            return layout;
         }
         // 選んでいる行の背景。lazygit の既定と同じ青
         let selected = Style::new().bg(Color::Blue);
         let mut rows: Vec<(Line, Style)> = Vec::new();
+        let mut targets: Vec<Option<Click>> = Vec::new();
         for (i, agent) in self.agents.iter().enumerate() {
             let (icon, color) = match agent.status {
                 Status::Working => (SPINNER[self.frame % SPINNER.len()], Color::Cyan),
@@ -777,14 +881,17 @@ impl List<'_> {
                 Style::new()
             };
             rows.push((line, style));
+            targets.push(Some(Click::Agent(i)));
         }
         rows.push((Line::default(), Style::new()));
         rows.push((Line::from(NEW_LABEL.bold()), Style::new()));
+        targets.extend([None, Some(Click::New)]);
         if let Some(chosen) = self.menu {
             let labels = Kind::ALL.iter().map(|k| k.label()).chain([RESUME_LABEL]);
             for (i, label) in labels.enumerate() {
                 let style = if i == chosen { selected } else { Style::new() };
                 rows.push((Line::raw(format!("    {label}")), style));
+                targets.push(Some(Click::Choice(i)));
             }
         }
         if let Some(notice) = self.notice {
@@ -808,7 +915,8 @@ impl List<'_> {
                 area.width,
                 height - list_height,
             );
-            self.draw_log(frame, log);
+            layout.log = Some(log.y);
+            layout.log_max = self.draw_log(frame, log);
         }
         let block = Block::bordered()
             .title(" Agents ".bold())
@@ -826,15 +934,19 @@ impl List<'_> {
         for (i, (line, style)) in visible.enumerate() {
             let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
             frame.render_widget(Paragraph::new(line).style(style), row);
+            if let Some(Some(click)) = targets.get(skip + i) {
+                layout.clicks.push((row.y, *click));
+            }
         }
         let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
         frame.render_widget(Paragraph::new(format!(" {HINT}").dim()), hint);
+        layout
     }
 
-    /// 映しているエージェントのログ。新しいものを下に出す
-    fn draw_log(&self, frame: &mut Frame, area: Rect) {
+    /// 映しているエージェントのログ。新しいものを下に出す。遡れる行数を返す
+    fn draw_log(&self, frame: &mut Frame, area: Rect) -> usize {
         if area.height < 3 {
-            return;
+            return 0;
         }
         let agent = self.agents.get(self.active);
         let title = match agent {
@@ -845,12 +957,43 @@ impl List<'_> {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let Some(agent) = agent else {
-            return;
+            return 0;
         };
         let lines = agent.log.lines(inner.width as usize);
-        let skip = lines.len().saturating_sub(inner.height as usize);
-        frame.render_widget(Paragraph::new(lines[skip..].to_vec()), inner);
+        let max = lines.len().saturating_sub(inner.height as usize);
+        let skip = max - self.log_scroll.min(max);
+        let shown = lines.into_iter().skip(skip).take(inner.height as usize);
+        frame.render_widget(Paragraph::new(shown.collect::<Vec<_>>()), inner);
+        max
     }
+}
+
+/// マウスを使うエージェントへ渡す、マウスの報告。エージェントがマウスを使っていなければ None
+fn encode_mouse(screen: &vt100::Screen, mouse: Mouse) -> Option<Vec<u8>> {
+    use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+    match screen.mouse_protocol_mode() {
+        Mode::None => return None,
+        // 押したときだけ知らせる形では、離したことは知らせない
+        Mode::Press if !mouse.press => return Some(Vec::new()),
+        _ => {}
+    }
+    let (col, row) = (mouse.col + 1, mouse.row + 1);
+    Some(match screen.mouse_protocol_encoding() {
+        Encoding::Sgr => {
+            let end = if mouse.press { 'M' } else { 'm' };
+            format!("\x1b[<{};{col};{row}{end}", mouse.button).into_bytes()
+        }
+        // 古い形は1バイトずつで送るので、223 を超える位置は表せない。離したときはボタンを 3 にする
+        _ => {
+            let button = if mouse.press {
+                mouse.button
+            } else {
+                3 | (mouse.button & !3)
+            };
+            let byte = |n: u16| (32 + n.min(223)) as u8;
+            vec![0x1b, b'[', b'M', byte(button), byte(col), byte(row)]
+        }
+    })
 }
 
 fn list_width(cols: u16) -> u16 {

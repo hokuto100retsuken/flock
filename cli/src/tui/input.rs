@@ -31,9 +31,110 @@ pub fn split(bytes: &[u8]) -> Vec<Input> {
     inputs
 }
 
+/// マウスの操作1つ。クライアントの端末に SGR 形式で報告させている
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mouse {
+    /// ボタンの番号。64 と 65 はホイール。Shift などを押していれば 4・8・16 が足される
+    pub button: u16,
+    /// 0 始まりの位置
+    pub col: u16,
+    pub row: u16,
+    /// 離したときは false
+    pub press: bool,
+}
+
+impl Mouse {
+    /// Shift などを除いたボタンの番号
+    pub fn base(self) -> u16 {
+        self.button & !(4 | 8 | 16)
+    }
+
+    /// ホイールなら上が -1、下が 1
+    pub fn wheel(self) -> Option<isize> {
+        match self.base() {
+            64 => Some(-1),
+            65 => Some(1),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Piece<'a> {
+    Bytes(&'a [u8]),
+    Mouse(Mouse),
+}
+
+/// キー入力からマウスの報告（`ESC [ < ボタン ; 列 ; 行 M`、離したときは末尾が m）を切り出す
+pub fn mice(bytes: &[u8]) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match parse_mouse(&bytes[i..]) {
+            Some((mouse, len)) => {
+                if start < i {
+                    pieces.push(Piece::Bytes(&bytes[start..i]));
+                }
+                pieces.push(Piece::Mouse(mouse));
+                i += len;
+                start = i;
+            }
+            None => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        pieces.push(Piece::Bytes(&bytes[start..]));
+    }
+    pieces
+}
+
+fn parse_mouse(bytes: &[u8]) -> Option<(Mouse, usize)> {
+    let rest = bytes.strip_prefix(b"\x1b[<")?;
+    let end = rest.iter().position(|b| *b == b'M' || *b == b'm')?;
+    let mut numbers = std::str::from_utf8(&rest[..end])
+        .ok()?
+        .split(';')
+        .map(|n| n.parse::<u16>().ok());
+    let (button, col, row) = (numbers.next()??, numbers.next()??, numbers.next()??);
+    let mouse = Mouse {
+        button,
+        col: col.checked_sub(1)?,
+        row: row.checked_sub(1)?,
+        press: rest[end] == b'M',
+    };
+    Some((mouse, 3 + end + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn マウスの報告をキー入力から切り出す() {
+        let wheel = Mouse {
+            button: 65,
+            col: 9,
+            row: 4,
+            press: true,
+        };
+        assert_eq!(
+            mice(b"a\x1b[<65;10;5Mb\x1b[<0;1;1m"),
+            vec![
+                Piece::Bytes(b"a"),
+                Piece::Mouse(wheel),
+                Piece::Bytes(b"b"),
+                Piece::Mouse(Mouse {
+                    button: 0,
+                    col: 0,
+                    row: 0,
+                    press: false
+                }),
+            ]
+        );
+        assert_eq!(wheel.wheel(), Some(1));
+        assert_eq!(mice(b"\x1b[<1;2"), vec![Piece::Bytes(b"\x1b[<1;2")]);
+    }
 
     #[test]
     fn 受け持つaltキーだけを取り出し前後はそのまま渡す() {

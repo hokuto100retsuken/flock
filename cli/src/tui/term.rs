@@ -13,7 +13,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
 };
 
 use super::daemon::Event;
@@ -156,6 +156,21 @@ impl Term {
         self.parser.screen()
     }
 
+    /// 遡って見ている行数
+    pub fn scrolled(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
+    /// lines 行だけ遡る（負なら戻る）。遡れる分より先へは行かない
+    pub fn scroll(&mut self, lines: isize) {
+        let to = (self.scrolled() as isize + lines).max(0) as usize;
+        self.parser.screen_mut().set_scrollback(to);
+    }
+
+    pub fn render(&mut self, area: Rect) -> Buffer {
+        render(&mut self.parser, area)
+    }
+
     /// エージェントが付けたウィンドウのタイトル
     pub fn title(&self) -> &str {
         &self.parser.callbacks().title
@@ -225,11 +240,60 @@ impl vt100::Callbacks for Notes {
     }
 }
 
-/// 画面を `area` に描く。画面より area が狭ければはみ出た分は描かない
-pub fn draw(screen: &vt100::Screen, area: Rect, buf: &mut Buffer) {
+/// 画面を area の大きさで描く。遡っている間も、エージェントの入力欄は今の内容のまま一番下に残す
+fn render<C: vt100::Callbacks>(parser: &mut vt100::Parser<C>, area: Rect) -> Buffer {
+    let mut buf = Buffer::empty(area);
+    let offset = parser.screen().scrollback();
+    if offset == 0 {
+        draw(parser.screen(), 0, area, &mut buf);
+        return buf;
+    }
+    parser.screen_mut().set_scrollback(0);
+    let pin = input_box(parser.screen()).min(area.height);
+    let rows = parser.screen().size().0.get();
+    let bottom = Rect::new(area.x, area.bottom() - pin, area.width, pin);
+    draw(parser.screen(), rows.saturating_sub(pin), bottom, &mut buf);
+    parser.screen_mut().set_scrollback(offset);
+    let top = Rect::new(area.x, area.y, area.width, area.height - pin);
+    draw(parser.screen(), 0, top, &mut buf);
+    // 遡っていることが分かるよう、右上に何行遡ったかを出す
+    let mark = format!(" ↑{offset} ");
+    let x = area.right().saturating_sub(mark.chars().count() as u16);
+    buf.set_string(
+        x,
+        area.y,
+        mark,
+        Style::new().fg(Color::Black).bg(Color::Yellow),
+    );
+    buf
+}
+
+/// Claude Code の入力欄（横線で挟まれた部分）から画面の下までの行数。入力欄がなければ 0。
+/// 入力が長くて画面のほとんどを占めるときは、遡った内容が見えるよう 2/3 までにする
+fn input_box(screen: &vt100::Screen) -> u16 {
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let rules: Vec<u16> = screen
+        .rows(0, cols)
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim();
+            line.chars().count() >= 10 && line.chars().all(|c| c == '─')
+        })
+        .map(|(i, _)| i as u16)
+        .collect();
+    // 下から2本目が入力欄の上の線
+    match rules.len() {
+        0 | 1 => 0,
+        n => (rows - rules[n - 2]).min(rows * 2 / 3),
+    }
+}
+
+/// 画面の from 行目からを `area` に描く。画面より area が狭ければはみ出た分は描かない
+pub fn draw(screen: &vt100::Screen, from: u16, area: Rect, buf: &mut Buffer) {
     for y in 0..area.height {
         for x in 0..area.width {
-            let Some(cell) = screen.cell(y, x) else {
+            let Some(cell) = screen.cell(from + y, x) else {
                 continue;
             };
             let target = &mut buf[(area.x + x, area.y + y)];
@@ -276,7 +340,7 @@ mod tests {
         let mut p = parser(2, 4);
         p.process(b"\x1b[1;31mab\x1b[0m");
         let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
-        draw(p.screen(), buf.area, &mut buf);
+        draw(p.screen(), 0, buf.area, &mut buf);
         let a = &buf[(0, 0)];
         assert_eq!(a.symbol(), "a");
         assert_eq!(a.fg, Color::Indexed(1));
@@ -289,7 +353,7 @@ mod tests {
         let mut p = parser(1, 4);
         p.process("あb".as_bytes());
         let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
-        draw(p.screen(), buf.area, &mut buf);
+        draw(p.screen(), 0, buf.area, &mut buf);
         assert_eq!(buf[(0, 0)].symbol(), "あ");
         assert_eq!(buf[(2, 0)].symbol(), "b");
     }
@@ -299,6 +363,25 @@ mod tests {
         let mut p = parser(5, 10);
         p.process(b"\x1b[3;4H\x1b[6n");
         assert_eq!(p.callbacks().replies, b"\x1b[3;4R");
+    }
+
+    #[test]
+    fn 遡っている間も入力欄は今の内容のまま一番下に残す() {
+        let mut p = vt100::Parser::new(nonzero(6), nonzero(12), 100);
+        for i in 0..20 {
+            p.process(format!("line{i}\r\n").as_bytes());
+        }
+        p.process("────────────\r\n> hi\r\n────────────\r\n? help".as_bytes());
+        p.screen_mut().set_scrollback(5);
+        let buf = render(&mut p, Rect::new(0, 0, 12, 6));
+        let rows: Vec<String> = (0..6)
+            .map(|y| (0..12).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        assert_eq!(rows[0].trim_end(), "line13   ↑5");
+        assert_eq!(rows[1].trim_end(), "line14");
+        assert_eq!(rows[2], "────────────");
+        assert_eq!(rows[3].trim_end(), "> hi");
+        assert_eq!(rows[5].trim_end(), "? help");
     }
 
     #[test]
