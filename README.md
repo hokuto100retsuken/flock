@@ -4,8 +4,8 @@ A terminal app that runs your coding agents side by side, like lazygit for agent
 
 ```
 ┌ Agents ──────────────────────┐ (the selected agent's terminal, full size)
-│  1 ⠙ app  ✳ Fix the login    │
-│  2 ✓ feature/rate-limit      │
+│  1 ⠙ main  Fix the login     │
+│  2 ✓ feature/rate-limit  Add │
 │                              │
 │＋ new                        │
 └──────────────────────────────┘
@@ -18,10 +18,10 @@ A terminal app that runs your coding agents side by side, like lazygit for agent
 │  test result: ok. 3 passed   │
 └──────────────────────────────┘
  Alt+j/k move · n new · r resume
- Alt+d diff · g log · q detach
+ Alt+d diff · w worktree · g log · q detach
 ```
 
-- The left column shows the agents at the top and the selected agent's log below. The right side is the selected agent's terminal, as is.
+- The left column shows the agents at the top and the selected agent's log below. Each agent is shown by its current branch (or its folder outside git) and the title of its conversation. The right side is the selected agent's terminal, as is.
 - States: `⠋` working / `●` blocked (Claude Code only) / `✓` done (finished while you weren't looking) / `○` idle. They come from the agents' hooks (see [Hooks](#hooks)).
 - The log shows each prompt and each tool call with its input and result, expanded, newest at the bottom.
 - A background daemon owns the agents. `Alt+q` detaches and the agents keep running; run `flock` again to reattach.
@@ -61,6 +61,7 @@ flock history      # list recent Claude Code and Antigravity conversations (used
 | `Alt+n` | `＋ new`: pick Claude Code, Antigravity or Resume (`↑` / `↓` or `j` / `k`, `Enter`) |
 | `Alt+r` | Resume a past conversation |
 | `Alt+d` | show the selected agent's `git diff` instead of its terminal |
+| `Alt+w` | move the selected agent to a new worktree, with its uncommitted changes and its conversation |
 | `Alt+g` | show / hide the log |
 | `Alt+q` | detach; the agents keep running |
 
@@ -69,6 +70,15 @@ Everything else goes to the selected agent. You can also click an agent or `＋ 
 ### Starting an agent in a worktree
 
 After picking Claude Code or Antigravity in `＋ new`, type a branch name and press `Enter`. flock creates a worktree at `<repo>/../<repo>-worktrees/<branch>` and starts the agent there, named after the branch. The branch is created from the current HEAD if it doesn't exist, and an existing worktree folder is reused. Press `Enter` with no name to start in the folder where you ran `flock`.
+
+### Moving an agent to a worktree
+
+When you started exploring in the main folder and want a branch after all, press `Alt+w`, type a branch name and press `Enter`. flock stops the agent, creates the worktree from the current HEAD (or checks out the branch if it exists), moves the uncommitted changes there with `git stash`, and starts the agent again in the worktree, resuming the same conversation. The main folder goes back to its branch with no changes, so another agent can work there.
+
+- Claude Code keeps a conversation in a folder named after the directory it was started in, and `--resume` only finds it from there. flock moves the conversation file to the worktree's folder under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`).
+- An agent that is working, or that hasn't reported its conversation yet (send it a prompt first), can't be moved.
+- If the changes can't be applied in the worktree, they are left in `git stash` and flock tells you. If the worktree can't be created, the agent is resumed in its original folder.
+- Claude Code asks whether you trust the new folder the first time.
 
 ### Diff
 

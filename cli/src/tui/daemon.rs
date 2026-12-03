@@ -52,6 +52,8 @@ pub enum Event {
     /// 新しいエージェントのための worktree を用意し終えた
     /// 最後は作るよう頼んだ時刻
     Worktree(Kind, String, Result<PathBuf>, Instant),
+    /// エージェントを worktree へ移す支度が済んだ。どのエージェントか、ブランチ、移した結果
+    Moved(u32, String, Result<worktree::Moved>),
 }
 
 struct Client {
@@ -142,7 +144,7 @@ const SPIN: Duration = Duration::from_millis(100);
 const WHEEL_LINES: isize = 3;
 const HINT: [&str; 2] = [
     "Alt+j/k move · n new · r resume",
-    "Alt+d diff · g log · q detach",
+    "Alt+d diff · w worktree · g log · q detach",
 ];
 const NEW_LABEL: &str = "＋ new";
 /// ＋ new の選択肢で、エージェントの種類の後に出す、過去の会話を再開する選択肢
@@ -161,6 +163,8 @@ struct Agent {
     log: Log,
     /// 今のブランチ。リポジトリの外なら None
     branch: Option<String>,
+    /// worktree へ移している最中なら、移す先のブランチ
+    moving: Option<String>,
 }
 
 impl Agent {
@@ -170,10 +174,13 @@ impl Agent {
     }
 
     /// 一覧で名前の後に出す、会話の題。まだ付いていなければエージェントの種類
-    fn topic(&self) -> &str {
+    fn topic(&self) -> String {
+        if let Some(branch) = &self.moving {
+            return format!("moving to {branch}…");
+        }
         match agents::topic(self.term.title()) {
-            "" => self.kind.label(),
-            topic => topic,
+            "" => self.kind.label().to_owned(),
+            topic => topic.to_owned(),
         }
     }
 
@@ -210,7 +217,7 @@ struct Daemon {
     /// Alt+n で開いた、起動するエージェントの選択肢。選んでいる位置
     menu: Option<usize>,
     /// ＋ new で種類を選んだ後に打つ、worktree を作るブランチの名前。空なら今のフォルダで起動する
-    branch: Option<(Kind, String)>,
+    branch: Option<(Purpose, String)>,
     /// 一覧の下にログを出す。Alt+g で切り替える
     show_log: bool,
     /// 遡って見ているログの、一番上の行。None なら新しいものに付いていく。
@@ -374,6 +381,7 @@ impl Daemon {
                     diff.loaded(lines);
                 }
             }
+            Event::Moved(id, branch, moved) => self.moved(id, branch, moved),
             Event::History(conversations) => {
                 if let Some(resume) = &mut self.resume {
                     resume.loaded(conversations);
@@ -462,6 +470,7 @@ impl Daemon {
                     'r' => self.open_resume(),
                     'd' if self.diff.is_some() => self.diff = None,
                     'd' => self.open_diff(),
+                    'w' => self.ask_move(),
                     _ => {}
                 }
             }
@@ -516,6 +525,7 @@ impl Daemon {
             started: Instant::now(),
             log: Log::default(),
             branch,
+            moving: None,
         });
         self.save();
         Ok(())
@@ -687,7 +697,7 @@ impl Daemon {
                     // 残りのキーはブランチの名前か Resume の絞り込みに使う
                     return match Kind::ALL.get(index) {
                         Some(kind) => {
-                            self.branch = Some((*kind, String::new()));
+                            self.branch = Some((Purpose::New(*kind), String::new()));
                             self.branch_keys(&bytes[1..])
                         }
                         None => {
@@ -718,10 +728,10 @@ impl Daemon {
     }
 
     fn branch_keys(&mut self, bytes: &[u8]) {
-        let Some((kind, branch)) = &mut self.branch else {
+        let Some((purpose, branch)) = &mut self.branch else {
             return;
         };
-        let kind = *kind;
+        let purpose = *purpose;
         let (key, rest) = input::edit_line(branch, bytes);
         match key {
             None | Some(Key::Up | Key::Down) => return self.branch_keys_rest(rest),
@@ -731,7 +741,11 @@ impl Daemon {
                     return;
                 };
                 let branch = branch.trim().to_owned();
-                self.create(kind, branch);
+                match purpose {
+                    Purpose::New(kind) => self.create(kind, branch),
+                    Purpose::Move(id) if !branch.is_empty() => self.move_agent(id, branch),
+                    Purpose::Move(_) => {}
+                }
             }
         }
         // 閉じた後に続けて打った分は、ふだんどおりエージェントへ渡す
@@ -762,6 +776,106 @@ impl Daemon {
             let prepared = worktree::prepare(&cwd, &branch);
             let _ = events.send(Event::Worktree(kind, branch, prepared, requested));
         });
+    }
+
+    /// Alt+w。映しているエージェントを worktree へ移すため、ブランチの名前を聞く
+    fn ask_move(&mut self) {
+        let Some(agent) = self.agents.get(self.active) else {
+            return;
+        };
+        let refusal = if agent.status == Status::Working {
+            Some("wait until the agent finishes before moving it")
+        } else if agent.session.is_none() {
+            // 会話の ID はフックの報告で分かる。分からないまま移すと会話を続けられない
+            Some("send the agent a prompt first, so that its conversation can be resumed")
+        } else if agent.moving.is_some() {
+            Some("the agent is already moving")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.notice = Some(refusal.to_owned());
+            return;
+        }
+        self.menu = None;
+        self.resume = None;
+        self.branch = Some((Purpose::Move(agent.term.id), String::new()));
+    }
+
+    /// エージェントを止めてから、worktree を用意し、変更と会話を移す。済んだら Event::Moved で起動し直す
+    fn move_agent(&mut self, id: u32, branch: String) {
+        let Some(agent) = self.agents.iter_mut().find(|a| a.term.id == id) else {
+            return;
+        };
+        // 会話のファイルを移す前に、書いているエージェントを止める
+        agent.moving = Some(branch.clone());
+        agent.term.kill();
+        let (cwd, session, events) = (
+            agent.cwd.clone(),
+            agent.session.clone(),
+            self.events.clone(),
+        );
+        thread::spawn(move || {
+            let moved = worktree::move_to(&cwd, &branch, session.as_deref());
+            let _ = events.send(Event::Moved(id, branch, moved));
+        });
+    }
+
+    /// 移す支度が済んだエージェントを、worktree で会話の続きから起動し直す。
+    /// 支度ができなかったら、元のフォルダで続きから起動し直す
+    fn moved(&mut self, id: u32, branch: String, moved: Result<worktree::Moved>) {
+        let Some(index) = self.agents.iter().position(|a| a.term.id == id) else {
+            return;
+        };
+        let agent = &mut self.agents[index];
+        let (cwd, name) = match moved {
+            Ok(moved) => {
+                self.notice = moved.warning;
+                // 何も送っていない会話は保存されていないので、新しい会話として始める
+                if !moved.resumable {
+                    agent.session = None;
+                }
+                (moved.path, branch)
+            }
+            Err(e) => {
+                self.notice = Some(e);
+                (agent.cwd.clone(), agent.name.clone())
+            }
+        };
+        let agent = &self.agents[index];
+        let new_id = self.next_term;
+        self.next_term += 1;
+        let (rows, cols) = term_size(self.size);
+        let command = agent.kind.command(&self.claude, agent.session.as_deref());
+        match Term::spawn(new_id, &command, &cwd, rows, cols, self.events.clone()) {
+            Ok(term) => {
+                let agent = &mut self.agents[index];
+                agent.term = term;
+                agent.cwd = cwd;
+                agent.name = name;
+                agent.moving = None;
+                agent.started = Instant::now();
+                agent.read_branch();
+                // diff を出していたら、移った先の diff に替える
+                if self.diff.as_ref().is_some_and(|d| d.agent == id) {
+                    self.open_diff();
+                }
+                self.save();
+            }
+            Err(e) => {
+                self.notice = Some(e);
+                let mut agent = self.agents.remove(index);
+                self.lost.push(agent.saved());
+                agent.moving = None;
+                if self.active >= self.agents.len() {
+                    self.active = self.agents.len().saturating_sub(1);
+                }
+                self.save();
+                if self.agents.is_empty() {
+                    self.exit();
+                }
+            }
+        }
     }
 
     fn open_resume(&mut self) {
@@ -873,6 +987,11 @@ impl Daemon {
         let Some(index) = self.agents.iter().position(|a| a.term.id == id) else {
             return;
         };
+        // worktree へ移すために止めたものは、移した後に起動し直すので一覧に残す
+        if self.agents[index].moving.is_some() {
+            self.agents[index].term.wait_exit();
+            return;
+        }
         let mut agent = self.agents.remove(index);
         let exited = agent.term.wait_exit();
         // 終わったのを確かめた子は回収済みで、番号が別のプロセスに使い回されているかもしれないので止めない
@@ -1028,13 +1147,22 @@ struct List<'a> {
     agents: &'a [Agent],
     active: usize,
     menu: Option<usize>,
-    branch: Option<&'a (Kind, String)>,
+    branch: Option<&'a (Purpose, String)>,
     notice: Option<&'a str>,
     creating: &'a [String],
     show_log: bool,
     log_scroll: Option<usize>,
     /// working のアイコンの何コマ目か
     frame: usize,
+}
+
+/// ブランチの名前を何のために聞いているか
+#[derive(Clone, Copy)]
+enum Purpose {
+    /// ＋ new で選んだ種類のエージェントを、その worktree で起動する
+    New(Kind),
+    /// 動いているエージェントを、その worktree へ移す
+    Move(u32),
 }
 
 /// 左の列のどこに何を描いたか
@@ -1107,8 +1235,16 @@ impl List<'_> {
             }
             target = rows.len() - 1;
         }
-        if let Some((kind, branch)) = self.branch {
-            rows.push((Line::raw(format!("    {}", kind.label())), selected));
+        if let Some((purpose, branch)) = self.branch {
+            let (title, empty) = match purpose {
+                Purpose::New(kind) => (kind.label().to_owned(), "empty: start in this folder"),
+                Purpose::Move(id) => {
+                    let agent = self.agents.iter().find(|a| a.term.id == *id);
+                    let label = agent.map(Agent::label).unwrap_or_default();
+                    (format!("move {label} to a worktree"), "empty: cancel")
+                }
+            };
+            rows.push((Line::raw(format!("    {title}")), selected));
             rows.push((
                 Line::from(vec![
                     Span::raw("    branch: "),
@@ -1118,10 +1254,7 @@ impl List<'_> {
                 ]),
                 Style::new(),
             ));
-            rows.push((
-                Line::from("    empty: start in this folder".dim()),
-                Style::new(),
-            ));
+            rows.push((Line::from(format!("    {empty}").dim()), Style::new()));
             targets.extend([None, None, None]);
             target = rows.len() - 1;
         }

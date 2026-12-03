@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::Result;
+use crate::{history::project_dir, Result};
 
 /// cwd のリポジトリに branch の worktree を用意して、そのフォルダを返す。
 /// すでに worktree があればそのまま使う。ブランチがなければ cwd の HEAD から作る
@@ -44,6 +44,75 @@ pub fn prepare(cwd: &Path, branch: &str) -> Result<PathBuf> {
         )?;
     }
     Ok(path)
+}
+
+/// worktree へ移した結果
+#[derive(Debug, PartialEq)]
+pub struct Moved {
+    pub path: PathBuf,
+    /// 移せたが気をつけてほしいこと（変更を戻せなかったなど）
+    pub warning: Option<String>,
+    /// 会話を続きから再開できるか。Claude Code は何も送っていない会話を保存しないので、続けられないことがある
+    pub resumable: bool,
+}
+
+/// 動いていたエージェントを branch の worktree へ移す。cwd のまだコミットしていない変更を持っていき、
+/// Claude Code の会話を worktree の側から再開できるようにする
+pub fn move_to(cwd: &Path, branch: &str, session: Option<&str>) -> Result<Moved> {
+    let path = prepare(cwd, branch)?;
+    let mut warning = None;
+    if !git(cwd, &["status", "--porcelain"])?.trim().is_empty() {
+        let message = format!("flock: move to {branch}");
+        git(
+            cwd,
+            &["stash", "push", "--include-untracked", "-m", &message],
+        )?;
+        // stash はリポジトリで共有なので、worktree の側で取り出せる
+        if let Err(e) = git(&path, &["stash", "pop"]) {
+            warning = Some(format!("the changes are left in git stash: {e}"));
+        }
+    }
+    let resumable = match session {
+        None => false,
+        Some(s) if s.starts_with("agy:") => true,
+        Some(session) => {
+            let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| crate::home().join(".claude"));
+            move_conversation(&config, cwd, &path, session)?
+        }
+    };
+    Ok(Moved {
+        path,
+        warning,
+        resumable,
+    })
+}
+
+/// Claude Code は会話をフォルダごとに分けて置き、別のフォルダからは --resume で開けないので、
+/// 会話のファイルを新しいフォルダの置き場所へ移す。写すと Resume の一覧に同じ会話が2つ並ぶ。
+/// 会話のファイルがなければ false
+fn move_conversation(config: &Path, from: &Path, to: &Path, session: &str) -> Result<bool> {
+    let file = format!("{session}.jsonl");
+    let source = [from.to_path_buf(), from.canonicalize().unwrap_or_default()]
+        .iter()
+        .map(|dir| {
+            config
+                .join("projects")
+                .join(project_dir(&dir.to_string_lossy()))
+                .join(&file)
+        })
+        .find(|f| f.is_file());
+    let Some(source) = source else {
+        return Ok(false);
+    };
+    let target = config
+        .join("projects")
+        .join(project_dir(&to.to_string_lossy()));
+    std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    std::fs::rename(&source, target.join(&file))
+        .map(|()| true)
+        .map_err(|e| format!("{}: {e}", source.display()))
 }
 
 /// main のリポジトリに対する branch の worktree の置き場所
@@ -90,6 +159,73 @@ mod tests {
         assert_eq!(
             path_for(Path::new("/src/flock"), "feature/a"),
             Some(PathBuf::from("/src/flock-worktrees/feature/a"))
+        );
+    }
+
+    fn repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("flock-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        git(&repo, &[&commit[..], &["commit", "-qm", "a"]].concat()).unwrap();
+        repo.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn まだコミットしていない変更を持って移る() {
+        let repo = repo("move");
+        fs::write(repo.join("a.txt"), "b\n").unwrap();
+        fs::write(repo.join("new.txt"), "n\n").unwrap();
+        let Moved { path, warning, .. } = move_to(&repo, "try", None).unwrap();
+        let moved = (
+            fs::read_to_string(path.join("a.txt")),
+            path.join("new.txt").exists(),
+        );
+        let left = fs::read_to_string(repo.join("a.txt"));
+        let _ = fs::remove_dir_all(repo.parent().unwrap());
+        assert_eq!(warning, None);
+        assert_eq!((moved.0.unwrap().as_str(), moved.1), ("b\n", true));
+        assert_eq!(left.unwrap(), "a\n");
+    }
+
+    #[test]
+    fn 会話のファイルを移した先の置き場所へ移す() {
+        let root = std::env::temp_dir().join(format!("flock-conv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let from = root.join("projects").join(project_dir("/src/app"));
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("s1.jsonl"), "{}\n").unwrap();
+        move_conversation(
+            &root,
+            Path::new("/src/app"),
+            Path::new("/src/app-worktrees/try"),
+            "s1",
+        )
+        .unwrap();
+        let moved = root
+            .join("projects/-src-app-worktrees-try/s1.jsonl")
+            .is_file();
+        let left = from.join("s1.jsonl").exists();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!((moved, left), (true, false));
+    }
+
+    #[test]
+    fn 会話の置き場所はclaude_codeと同じ名前にする() {
+        assert_eq!(
+            project_dir("/Users/me/src/my_app.v2"),
+            "-Users-me-src-my-app-v2"
         );
     }
 

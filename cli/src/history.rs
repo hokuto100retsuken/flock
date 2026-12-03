@@ -90,15 +90,34 @@ fn claude(projects: &Path) -> Vec<Entry> {
         let Ok(file) = File::open(&path) else { continue };
         let Some(session) = read_claude(BufReader::new(file)) else { continue };
         let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        // Claude Code は会話を起動したフォルダの置き場所に置き、そのフォルダでしか再開できない。
+        // flock が worktree へ移した会話は、途中から移した先の置き場所にあるので、そちらのフォルダで開く
+        let project = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy());
+        let cwd = match session.last_cwd {
+            Some(last)
+                if project.as_deref() == Some(&project_dir(&last))
+                    && project.as_deref() != Some(&project_dir(&session.cwd)) =>
+            {
+                last
+            }
+            _ => session.cwd,
+        };
         entries.push(Entry {
             agent: "claude",
             id: id.to_owned(),
             updated: session.spoke.unwrap_or(modified),
-            cwd: session.cwd,
+            cwd,
             title: session.title,
         });
     }
     entries
+}
+
+/// Claude Code が cwd の会話を置くフォルダの名前。英数字以外を - にしたもの
+pub fn project_dir(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,6 +126,8 @@ struct Session {
     title: String,
     /// 最後の発言の時刻
     spoke: Option<i64>,
+    /// 最後の発言のときの作業フォルダ
+    last_cwd: Option<String>,
 }
 
 /// 会話のファイルから、最初に出てくる作業フォルダ、題、最後の発言の時刻を読む。
@@ -142,10 +163,10 @@ fn read_claude(reader: impl BufRead) -> Option<Session> {
         }
     }
     // 道具の結果の中に入れ子の timestamp が出ることもあるので、行の一番外側の値だけを使う
-    let spoke = last_stamped
-        .and_then(|line| serde_json::from_slice::<Value>(&line).ok())
-        .and_then(|value| epoch(value["timestamp"].as_str()?));
-    Some(Session { cwd: cwd?, title: custom.or(ai)?, spoke })
+    let last = last_stamped.and_then(|line| serde_json::from_slice::<Value>(&line).ok());
+    let spoke = last.as_ref().and_then(|value| epoch(value["timestamp"].as_str()?));
+    let last_cwd = last.as_ref().and_then(|value| Some(value["cwd"].as_str()?.to_owned()));
+    Some(Session { cwd: cwd?, title: custom.or(ai)?, spoke, last_cwd })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -251,7 +272,12 @@ mod tests {
             "{\"type\":\"ai-title\",\"aiTitle\":\"新しい題\"}\n",
             "{\"type\":\"atis-latch\"}\n",
         );
-        let session = Session { cwd: "/a".into(), title: "新しい題".into(), spoke: Some(2) };
+        let session = Session {
+            cwd: "/a".into(),
+            title: "新しい題".into(),
+            spoke: Some(2),
+            last_cwd: Some("/b".into()),
+        };
         assert_eq!(read_claude(jsonl.as_bytes()), Some(session));
     }
 
