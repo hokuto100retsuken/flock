@@ -21,8 +21,9 @@ const HINT: &str = "j/k scroll · Space/b page · r reload · Esc close";
 
 /// cwd の変更を1行ずつ。変更がなければ空
 pub fn load(cwd: &Path) -> Result<Vec<String>> {
-    git(cwd, &["rev-parse", "--git-dir"])
-        .map_err(|_| format!("{}: not in a git repository", cwd.display()))?;
+    // diff はリポジトリ全体を出すので、追跡していないファイルも全体から拾えるよう一番上で動かす
+    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let cwd = Path::new(top.trim());
     // まだコミットがないリポジトリには HEAD がないので、空のツリーとの差分を出す
     let base = match git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
         Ok(_) => "HEAD".to_owned(),
@@ -52,6 +53,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
+        // 日本語のファイル名を \346… のような形にしない
+        .args(["-c", "core.quotePath=false"])
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -59,7 +62,14 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        // 失敗の前に経過を出すことがあるので、最後の行を理由にする
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(stderr
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("git failed")
+            .to_owned())
     }
 }
 
@@ -95,7 +105,7 @@ impl Diff {
         let len = lines.as_ref().map_or(0, Vec::len);
         self.lines = Some(lines);
         // 読み直しても見ていた位置を保つ
-        self.top = self.top.min(len.saturating_sub(1));
+        self.top = self.top.min(len.saturating_sub(self.height));
     }
 
     pub fn scroll(&mut self, step: isize) {
@@ -212,6 +222,8 @@ mod tests {
                 "user.name=t",
                 "-c",
                 "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
                 "commit",
                 "-qm",
                 "a",
@@ -219,13 +231,15 @@ mod tests {
         )
         .unwrap();
         fs::write(repo.join("a.txt"), "b\n").unwrap();
-        fs::write(repo.join("new.txt"), "").unwrap();
-        let lines = load(&repo).unwrap();
+        fs::write(repo.join("新規.txt"), "").unwrap();
+        fs::create_dir(repo.join("sub")).unwrap();
+        // サブフォルダから読んでも、リポジトリ全体の変更を出す
+        let lines = load(&repo.join("sub")).unwrap();
         let _ = fs::remove_dir_all(&repo);
         assert!(lines.contains(&"-a".to_owned()) && lines.contains(&"+b".to_owned()));
         assert_eq!(
             lines[lines.len() - 2..],
-            ["Untracked files:", "    new.txt"]
+            ["Untracked files:", "    新規.txt"]
         );
     }
 
@@ -233,7 +247,7 @@ mod tests {
     fn リポジトリの外では読めないと伝える() {
         assert!(load(Path::new("/"))
             .unwrap_err()
-            .contains("not in a git repository"));
+            .contains("not a git repository"));
     }
 
     #[test]

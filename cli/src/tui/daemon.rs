@@ -871,6 +871,13 @@ impl Daemon {
         }
         self.seen();
         self.save();
+        // 終わったエージェントの diff を出していたら、映す先のエージェントの diff に替える
+        if self.diff.as_ref().is_some_and(|d| d.agent == id) {
+            self.diff = None;
+            if !self.agents.is_empty() {
+                self.open_diff();
+            }
+        }
         if self.agents.is_empty() {
             match self.notice.take() {
                 Some(message) if exited != Some(true) => self.fail(message),
