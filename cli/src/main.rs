@@ -48,7 +48,14 @@ fn main() -> ExitCode {
         }
         Some("history") => history::run(),
         Some("setup") => setup::run(),
-        Some("tui") => tui::client(args.get(1).map(String::as_str) == Some("--fresh")),
+        Some("tui") => match args.get(1).map(String::as_str) {
+            None => tui::client(false),
+            Some("--fresh") => tui::client(true),
+            Some(_) => {
+                eprintln!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
         Some("tui-daemon") => tui::daemon(),
         Some("hook") => Ok(hook::run(args.get(1).map(String::as_str).unwrap_or_default())),
         _ => {

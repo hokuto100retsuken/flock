@@ -165,14 +165,15 @@ impl Term {
         let _ = self.child.kill();
     }
 
-    /// 端末が閉じた後に、エージェントが正常に終わったか。閉じてもすぐには終わっていないことがあるので少し待つ
-    pub fn exited_ok(&mut self) -> bool {
+    /// 端末が閉じた後に、エージェントが正常に終わったか。閉じてもすぐには終わっていないことがあるので少し待つ。
+    /// 待っても終わらなければ None
+    pub fn wait_exit(&mut self) -> Option<bool> {
         let deadline = Instant::now() + Duration::from_millis(200);
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) => return Some(status.success()),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                _ => return false,
+                _ => return None,
             }
         }
     }

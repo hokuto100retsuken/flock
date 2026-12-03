@@ -118,7 +118,10 @@ const FRAME: Duration = Duration::from_millis(16);
 /// クライアントへの書き込みを待つ時間。読まなくなったクライアントでデーモンが止まらないよう、超えたら切り離す
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 左の一覧の幅。端末が狭いときは幅の 1/3 まで縮める
-const LIST_WIDTH: u16 = 32;
+const LIST_WIDTH: u16 = 42;
+/// 起動してからこの時間のうちに落ちたエージェントは、戻しても同じく落ちるので戻さない
+/// （消した worktree のフォルダや、消えた会話の ID など）
+const QUICK_EXIT: Duration = Duration::from_secs(5);
 /// working のアイコンをこの順に回す
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN: Duration = Duration::from_millis(100);
@@ -134,6 +137,7 @@ struct Agent {
     status: Status,
     /// 会話の ID。フックが報告してくるまでは分からない
     session: Option<String>,
+    started: Instant,
 }
 
 impl Agent {
@@ -242,7 +246,9 @@ impl Daemon {
             claude,
             agents: Vec::new(),
             active: 0,
-            next_term: 1,
+            // 前のデーモンのエージェントが遅れて報告してきても、別のエージェントの報告と取り違えないよう、
+            // デーモンごとに番号の始まりを変える
+            next_term: (std::process::id() % 100_000) * 1000 + 1,
             client: None,
             pending: Vec::new(),
             next_client: 1,
@@ -374,6 +380,13 @@ impl Daemon {
             .map(|s| agents::load(&s))
             .unwrap_or_default();
         for agent in saved {
+            if !agent.cwd.is_dir() {
+                eprintln!(
+                    "flock: cannot restore an agent: {}: no such folder",
+                    agent.cwd.display()
+                );
+                continue;
+            }
             if let Err(e) = self.spawn(agent.kind, agent.name, agent.cwd, agent.session) {
                 eprintln!("flock: cannot restore an agent: {e}");
             }
@@ -381,10 +394,7 @@ impl Daemon {
         if self.agents.is_empty() {
             let cwd = self.cwd.clone();
             if let Err(e) = self.spawn(Kind::Claude, name_of(&cwd), cwd, None) {
-                if let Some(mut client) = self.client.take() {
-                    let _ = Reply::Error(e).write(&mut client.stream);
-                }
-                self.done = true;
+                self.fail(e);
             }
         }
         self.active = 0;
@@ -403,6 +413,7 @@ impl Daemon {
             kind,
             status: Status::Idle,
             session,
+            started: Instant::now(),
         });
         self.save();
         Ok(())
@@ -456,7 +467,9 @@ impl Daemon {
                     }
                     1
                 }
-                [0x1b] | [b'q', ..] => {
+                // 矢印以外のキーの並びは読み飛ばす
+                [0x1b, b'[' | b'O', _, ..] => 3,
+                [0x1b, ..] | [b'q', ..] => {
                     self.menu = None;
                     1
                 }
@@ -509,7 +522,9 @@ impl Daemon {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        match fs::write(path, &saved) {
+        // 書いている途中で落ちても前の中身が残るよう、別のファイルに書いてから置き換える
+        let temporary = path.with_extension("tmp");
+        match fs::write(&temporary, &saved).and_then(|()| fs::rename(&temporary, path)) {
             Ok(()) => self.saved = saved,
             Err(e) => eprintln!("flock: {}: {e}", path.display()),
         }
@@ -545,24 +560,45 @@ impl Daemon {
             return;
         };
         let mut agent = self.agents.remove(index);
-        // 正常に終えたものは戻さない。落ちたものや、OS の終了で止められたものは次に起動したときに戻す
-        if !agent.term.exited_ok() {
-            self.lost.push(agent.saved());
+        let exited = agent.term.wait_exit();
+        // 終わったのを確かめた子は回収済みで、番号が別のプロセスに使い回されているかもしれないので止めない
+        if exited.is_none() {
+            agent.term.kill();
         }
-        agent.term.kill();
+        // 正常に終えたものは戻さない。落ちたものや、OS の終了で止められたものは次に起動したときに戻す
+        if exited != Some(true) {
+            let message = if agent.started.elapsed() < QUICK_EXIT {
+                format!("{} exited right after starting", agent.name)
+            } else {
+                self.lost.push(agent.saved());
+                format!("{} exited unexpectedly", agent.name)
+            };
+            self.notice = Some(message);
+        }
         if index < self.active || self.active >= self.agents.len() {
             self.active = self.active.saturating_sub(1);
         }
         self.seen();
         self.save();
         if self.agents.is_empty() {
-            self.exit();
+            match self.notice.take() {
+                Some(message) if exited != Some(true) => self.fail(message),
+                _ => self.exit(),
+            }
         }
     }
 
     fn exit(&mut self) {
         if let Some(mut client) = self.client.take() {
             let _ = Reply::Exited.write(&mut client.stream);
+        }
+        self.done = true;
+    }
+
+    /// 続けられないので、理由をクライアントに伝えて終える
+    fn fail(&mut self, message: String) {
+        if let Some(mut client) = self.client.take() {
+            let _ = Reply::Error(message).write(&mut client.stream);
         }
         self.done = true;
     }
@@ -687,7 +723,15 @@ impl List<'_> {
             .border_style(Color::Green);
         let inner = block.inner(boxed);
         frame.render_widget(block, boxed);
-        for (i, (line, style)) in rows.into_iter().enumerate().take(inner.height as usize) {
+        // 入りきらないときは、選んでいる行（選択肢を開いていれば選択肢の最後）が見えるところまで送る
+        let target = if self.menu.is_some() {
+            self.agents.len() + 1 + Kind::ALL.len()
+        } else {
+            self.active
+        };
+        let skip = (target + 1).saturating_sub(inner.height as usize);
+        let visible = rows.into_iter().skip(skip).take(inner.height as usize);
+        for (i, (line, style)) in visible.enumerate() {
             let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
             frame.render_widget(Paragraph::new(line).style(style), row);
         }
@@ -761,5 +805,76 @@ mod tests {
         assert_eq!(daemon.menu, None);
         assert_eq!(daemon.agents.len(), 2);
         assert_eq!(daemon.active, 1);
+    }
+
+    fn daemon_with(names: &[&str], saved_path: Option<PathBuf>) -> (Daemon, UnixStream) {
+        let (events, _received) = sync_channel(EVENTS);
+        let mut daemon = Daemon::new(events, vec!["sleep".into(), "5".into()], saved_path);
+        for name in names {
+            daemon
+                .spawn(Kind::Claude, (*name).into(), "/".into(), None)
+                .unwrap();
+        }
+        let (a, peer) = UnixStream::pair().unwrap();
+        daemon.handle(Event::Attach(a));
+        daemon.promote(1);
+        (daemon, peer)
+    }
+
+    fn report(agent: u32, state: &str, session: &str) -> Request {
+        Request::Report(proto::Report {
+            agent,
+            state: state.into(),
+            session: session.into(),
+            ..proto::Report::default()
+        })
+    }
+
+    #[test]
+    fn 映している間の完了はidle_映していなければdoneで_映すとidleに戻る() {
+        let (mut daemon, _peer) = daemon_with(&["a", "b"], None);
+        let ids: Vec<u32> = daemon.agents.iter().map(|a| a.term.id).collect();
+        daemon.handle(Event::Request(9, report(ids[0], "stop", "")));
+        daemon.handle(Event::Request(9, report(ids[1], "stop", "")));
+        assert_eq!(daemon.agents[0].status, Status::Idle);
+        assert_eq!(daemon.agents[1].status, Status::Done);
+        daemon.handle(Event::Request(1, Request::Alt('j')));
+        assert_eq!(daemon.agents[1].status, Status::Idle);
+    }
+
+    #[test]
+    fn 前のエージェントが閉じても選んでいるエージェントは変わらない() {
+        let (mut daemon, _peer) = daemon_with(&["a", "b", "c"], None);
+        daemon.select(2);
+        let first = daemon.agents[0].term.id;
+        daemon.close(first);
+        assert_eq!(daemon.agents[daemon.active].name, "c");
+    }
+
+    #[test]
+    fn 起動してすぐ落ちたものは戻さず_しばらく動いてから落ちたものは戻す() {
+        let (mut daemon, _peer) = daemon_with(&["quick", "long", "rest"], None);
+        let quick = daemon.agents[0].term.id;
+        daemon.close(quick);
+        daemon.agents[0].started -= QUICK_EXIT;
+        let long = daemon.agents[0].term.id;
+        daemon.close(long);
+        let lost: Vec<&str> = daemon.lost.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(lost, ["long"]);
+        assert_eq!(daemon.notice.as_deref(), Some("long exited unexpectedly"));
+    }
+
+    #[test]
+    fn 書き出した会話の続きから起動し直す() {
+        let path = env::temp_dir().join(format!("flock-test-{}.agents", std::process::id()));
+        let (mut daemon, _peer) = daemon_with(&["a"], Some(path.clone()));
+        let id = daemon.agents[0].term.id;
+        daemon.handle(Event::Request(9, report(id, "working", "s1")));
+        drop(daemon);
+        let (mut restored, _peer) = daemon_with(&[], Some(path.clone()));
+        restored.restore();
+        let _ = fs::remove_file(&path);
+        assert_eq!(restored.agents.len(), 1);
+        assert_eq!(restored.agents[0].session.as_deref(), Some("s1"));
     }
 }
