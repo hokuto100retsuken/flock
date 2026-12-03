@@ -31,6 +31,67 @@ pub fn split(bytes: &[u8]) -> Vec<Input> {
     inputs
 }
 
+/// 1行の入力欄で、文字の追加と削除のほかに受け持つキー
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Up,
+    Down,
+    Enter,
+    /// Esc か Ctrl+C
+    Cancel,
+}
+
+/// 1行の入力欄のキーを読む。文字と Backspace は text に反映し、それ以外のキーを届いた順に返す。
+/// 速く打つと複数のキーが一度に届くので、先頭から1つずつ読む
+pub fn edit_line(text: &mut String, mut bytes: &[u8]) -> Vec<Key> {
+    let mut keys = Vec::new();
+    while !bytes.is_empty() {
+        let len = match bytes {
+            [0x1b, b'[' | b'O', b'A', ..] => {
+                keys.push(Key::Up);
+                3
+            }
+            [0x1b, b'[' | b'O', b'B', ..] => {
+                keys.push(Key::Down);
+                3
+            }
+            // 矢印以外のキーの並び（貼り付けの印や Delete など）は読み飛ばす
+            [0x1b, b'[' | b'O', ..] => escape_len(bytes),
+            [0x1b, ..] | [0x03, ..] => {
+                keys.push(Key::Cancel);
+                1
+            }
+            [b'\r' | b'\n', ..] => {
+                keys.push(Key::Enter);
+                1
+            }
+            [0x7f | 0x08, ..] => {
+                text.pop();
+                1
+            }
+            [] | [0x00..=0x1f, ..] => 1,
+            [first, ..] => {
+                let len = utf8_len(*first).min(bytes.len());
+                if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
+                    text.push_str(s);
+                }
+                len
+            }
+        };
+        bytes = &bytes[len..];
+    }
+    keys
+}
+
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0xf0.. => 4,
+        0xe0.. => 3,
+        0xc0.. => 2,
+        _ => 1,
+    }
+}
+
 /// ESC [ や ESC O で始まるキーの並びの長さ。途中で切れていれば残り全部
 pub fn escape_len(bytes: &[u8]) -> usize {
     match bytes {

@@ -9,7 +9,10 @@ use ratatui::{
     Frame,
 };
 
-use super::{agents::Kind, input};
+use super::{
+    agents::Kind,
+    input::{self, Key},
+};
 use crate::{history, hook::Local};
 
 /// 一覧でフォルダ名に取る幅
@@ -108,43 +111,24 @@ impl Resume {
         self.selected = (self.selected as isize + step).clamp(0, last) as usize;
     }
 
-    /// 速く打つと複数のキーが一度に届くので、先頭から1つずつ読む
-    pub fn keys(&mut self, mut bytes: &[u8]) -> Action {
-        while !bytes.is_empty() {
-            let len = match bytes {
-                [0x1b, b'[' | b'O', b'A', ..] => {
-                    self.move_by(-1);
-                    3
-                }
-                [0x1b, b'[' | b'O', b'B', ..] => {
-                    self.move_by(1);
-                    3
-                }
-                // 矢印以外のキーの並びは読み飛ばす
-                [0x1b, b'[' | b'O', ..] => input::escape_len(bytes),
-                [0x1b, ..] | [0x03, ..] => return Action::Close,
-                [b'\r' | b'\n', ..] => {
+    pub fn keys(&mut self, bytes: &[u8]) -> Action {
+        let before = self.query.clone();
+        let keys = input::edit_line(&mut self.query, bytes);
+        if self.query != before {
+            self.selected = 0;
+        }
+        for key in keys {
+            match key {
+                Key::Up => self.move_by(-1),
+                Key::Down => self.move_by(1),
+                Key::Cancel => return Action::Close,
+                Key::Enter => {
                     return match self.filtered().get(self.selected) {
                         Some(c) => Action::Open((*c).clone()),
                         None => Action::None,
                     }
                 }
-                [0x7f | 0x08, ..] => {
-                    self.query.pop();
-                    self.selected = 0;
-                    1
-                }
-                [b, ..] if *b < 0x20 => 1,
-                _ => {
-                    let len = utf8_len(bytes[0]).min(bytes.len());
-                    if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
-                        self.query.push_str(s);
-                        self.selected = 0;
-                    }
-                    len
-                }
-            };
-            bytes = &bytes[len..];
+            }
         }
         Action::None
     }
@@ -201,15 +185,6 @@ impl Resume {
                 row(2 + (i - skip) as u16),
             );
         }
-    }
-}
-
-fn utf8_len(first: u8) -> usize {
-    match first {
-        0xf0.. => 4,
-        0xe0.. => 3,
-        0xc0.. => 2,
-        _ => 1,
     }
 }
 

@@ -24,12 +24,13 @@ use ratatui::{
 use super::{
     agents::{self, Kind, Saved, Status},
     create_socket_dir,
-    input::{self, Mouse, Piece},
+    input::{self, Key, Mouse, Piece},
     log::Log,
     proto::{self, Reply, Request},
     resume::{self, Action, Conversation, Resume},
     saved_path, socket_path,
     term::Term,
+    worktree,
 };
 use crate::Result;
 
@@ -44,6 +45,8 @@ pub enum Event {
     Gone(u64),
     /// Resume で選ぶ、最近の会話を読み終えた
     History(Vec<Conversation>),
+    /// 新しいエージェントのための worktree を用意し終えた
+    Worktree(Kind, String, Result<PathBuf>),
 }
 
 struct Client {
@@ -178,6 +181,8 @@ struct Daemon {
     cwd: PathBuf,
     /// Alt+n で開いた、起動するエージェントの選択肢。選んでいる位置
     menu: Option<usize>,
+    /// ＋ new で種類を選んだ後に打つ、worktree を作るブランチの名前。空なら今のフォルダで起動する
+    branch: Option<(Kind, String)>,
     /// 一覧の下にログを出す。Alt+g で切り替える
     show_log: bool,
     /// 遡って見ているログの、一番上の行。None なら新しいものに付いていく。
@@ -274,6 +279,7 @@ impl Daemon {
             size: (24, 80),
             cwd: PathBuf::from("/"),
             menu: None,
+            branch: None,
             resume: None,
             show_log: true,
             log_scroll: None,
@@ -311,6 +317,13 @@ impl Daemon {
                 }
             }
             Event::Request(..) => {}
+            Event::Worktree(kind, branch, prepared) => match prepared {
+                Ok(path) => {
+                    self.notice = None;
+                    self.start(kind, branch, path, None);
+                }
+                Err(e) => self.notice = Some(e),
+            },
             Event::History(conversations) => {
                 if let Some(resume) = &mut self.resume {
                     resume.loaded(conversations);
@@ -387,7 +400,12 @@ impl Daemon {
                     'k' => self.select(agents::neighbor(self.agents.len(), self.active, -1)),
                     'n' => {
                         self.resume = None;
-                        self.menu = if self.menu.is_some() { None } else { Some(0) };
+                        self.menu = if self.menu.is_some() || self.branch.is_some() {
+                            None
+                        } else {
+                            Some(0)
+                        };
+                        self.branch = None;
                     }
                     'g' => self.show_log = !self.show_log,
                     'r' if self.resume.is_some() => self.resume = None,
@@ -463,6 +481,7 @@ impl Daemon {
             match piece {
                 Piece::Mouse(mouse) => self.mouse(mouse),
                 Piece::Bytes(bytes) if self.resume.is_some() => self.resume_keys(bytes),
+                Piece::Bytes(bytes) if self.branch.is_some() => self.branch_keys(bytes),
                 Piece::Bytes(bytes) if self.menu.is_some() => self.menu_keys(bytes),
                 Piece::Bytes(bytes) => {
                     if let Some(agent) = self.agents.get_mut(self.active) {
@@ -557,18 +576,17 @@ impl Daemon {
                 }
                 [b'\r' | b'\n', ..] => {
                     self.menu = None;
-                    match Kind::ALL.get(index) {
+                    // 残りのキーはブランチの名前か Resume の絞り込みに使う
+                    return match Kind::ALL.get(index) {
                         Some(kind) => {
-                            let cwd = self.cwd.clone();
-                            self.start(*kind, name_of(&cwd), cwd, None);
+                            self.branch = Some((*kind, String::new()));
+                            self.branch_keys(&bytes[1..])
                         }
-                        // 残りのキーは Resume の絞り込みに使う
                         None => {
                             self.open_resume();
-                            return self.resume_keys(&bytes[1..]);
+                            self.resume_keys(&bytes[1..])
                         }
-                    }
-                    1
+                    };
                 }
                 // 矢印以外のキーの並びは読み飛ばす
                 [0x1b, b'[' | b'O', ..] => input::escape_len(bytes),
@@ -592,6 +610,40 @@ impl Daemon {
         match self.spawn(kind, name, cwd, session) {
             Ok(()) => self.select(self.agents.len() - 1),
             Err(e) => self.notice = Some(e),
+        }
+    }
+
+    fn branch_keys(&mut self, bytes: &[u8]) {
+        let Some((kind, branch)) = &mut self.branch else {
+            return;
+        };
+        let kind = *kind;
+        for key in input::edit_line(branch, bytes) {
+            match key {
+                Key::Up | Key::Down => {}
+                Key::Cancel => {
+                    self.branch = None;
+                    return;
+                }
+                Key::Enter => {
+                    let Some((_, branch)) = self.branch.take() else {
+                        return;
+                    };
+                    let cwd = self.cwd.clone();
+                    let branch = branch.trim().to_owned();
+                    if branch.is_empty() {
+                        return self.start(kind, name_of(&cwd), cwd, None);
+                    }
+                    // checkout に時間がかかっても画面が止まらないよう、別のスレッドで作る
+                    self.notice = Some(format!("creating the worktree for {branch}…"));
+                    let events = self.events.clone();
+                    thread::spawn(move || {
+                        let prepared = worktree::prepare(&cwd, &branch);
+                        let _ = events.send(Event::Worktree(kind, branch, prepared));
+                    });
+                    return;
+                }
+            }
         }
     }
 
@@ -773,6 +825,7 @@ impl Daemon {
             agents: &self.agents,
             active: self.active,
             menu: self.menu,
+            branch: self.branch.as_ref(),
             notice: self.notice.as_deref(),
             show_log: self.show_log,
             log_scroll: self.log_scroll,
@@ -826,6 +879,7 @@ struct List<'a> {
     agents: &'a [Agent],
     active: usize,
     menu: Option<usize>,
+    branch: Option<&'a (Kind, String)>,
     notice: Option<&'a str>,
     show_log: bool,
     log_scroll: Option<usize>,
@@ -892,6 +946,8 @@ impl List<'_> {
         rows.push((Line::default(), Style::new()));
         rows.push((Line::from(NEW_LABEL.bold()), Style::new()));
         targets.extend([None, Some(Click::New)]);
+        // 入りきらないときに見えるところまで送る行。選択肢を開いていればその最後
+        let mut target = self.active;
         if let Some(chosen) = self.menu {
             let labels = Kind::ALL.iter().map(|k| k.label()).chain([RESUME_LABEL]);
             for (i, label) in labels.enumerate() {
@@ -899,6 +955,24 @@ impl List<'_> {
                 rows.push((Line::raw(format!("    {label}")), style));
                 targets.push(Some(Click::Choice(i)));
             }
+            target = rows.len() - 1;
+        }
+        if let Some((kind, branch)) = self.branch {
+            rows.push((Line::raw(format!("    {}", kind.label())), selected));
+            rows.push((
+                Line::from(vec![
+                    Span::raw("    branch: "),
+                    Span::raw(branch.as_str()),
+                    Span::styled("▏", Modifier::DIM),
+                ]),
+                Style::new(),
+            ));
+            rows.push((
+                Line::from("    empty: start in this folder".dim()),
+                Style::new(),
+            ));
+            targets.extend([None, None, None]);
+            target = rows.len() - 1;
         }
         if let Some(notice) = self.notice {
             rows.push((Line::from(format!(" {notice}").red()), Style::new()));
@@ -930,11 +1004,6 @@ impl List<'_> {
         let inner = block.inner(boxed);
         frame.render_widget(block, boxed);
         // 入りきらないときは、選んでいる行（選択肢を開いていれば選択肢の最後）が見えるところまで送る
-        let target = if self.menu.is_some() {
-            self.agents.len() + 2 + Kind::ALL.len()
-        } else {
-            self.active
-        };
         let skip = (target + 1).saturating_sub(inner.height as usize);
         let visible = rows.into_iter().skip(skip).take(inner.height as usize);
         for (i, (line, style)) in visible.enumerate() {
@@ -1063,9 +1132,10 @@ mod tests {
         daemon.handle(Event::Request(1, Request::Alt('n')));
         daemon.handle(Event::Request(
             1,
-            Request::Input(b"\x1b[B\x1b[A\r".to_vec()),
+            Request::Input(b"\x1b[B\x1b[A\r\r".to_vec()),
         ));
-        assert_eq!(daemon.menu, None);
+        // 種類を選ぶとブランチの名前を聞き、空なら今のフォルダで起動する
+        assert_eq!((daemon.menu, daemon.branch.is_none()), (None, true));
         assert_eq!(daemon.agents.len(), 2);
         assert_eq!(daemon.active, 1);
     }

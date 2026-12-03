@@ -7,6 +7,7 @@ mod log;
 mod proto;
 mod resume;
 mod term;
+mod worktree;
 
 use std::{
     env, fs,
