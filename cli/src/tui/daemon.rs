@@ -180,8 +180,9 @@ struct Daemon {
     menu: Option<usize>,
     /// 一覧の下にログを出す。Alt+g で切り替える
     show_log: bool,
-    /// ログを下から何行遡って見ているか
-    log_scroll: usize,
+    /// 遡って見ているログの、一番上の行。None なら新しいものに付いていく。
+    /// 上から数えるので、遡っている間に報告が届いても見ている位置は動かない
+    log_scroll: Option<usize>,
     /// 最後に描いた左の列の配置。マウスで押した位置を読むのに使う
     layout: Layout,
     /// 開いている Resume の画面
@@ -275,7 +276,7 @@ impl Daemon {
             menu: None,
             resume: None,
             show_log: true,
-            log_scroll: 0,
+            log_scroll: None,
             layout: Layout::default(),
             notice: None,
             saved_path,
@@ -451,7 +452,7 @@ impl Daemon {
     fn select(&mut self, index: usize) {
         if index < self.agents.len() {
             self.active = index;
-            self.log_scroll = 0;
+            self.log_scroll = None;
             self.seen();
         }
     }
@@ -479,14 +480,18 @@ impl Daemon {
         if mouse.col < width {
             if let Some(step) = mouse.wheel() {
                 if self.layout.log.is_some_and(|top| mouse.row >= top) {
-                    let scroll = self.log_scroll as isize - step * WHEEL_LINES;
-                    self.log_scroll = (scroll.max(0) as usize).min(self.layout.log_max);
+                    let max = self.layout.log_max;
+                    let top = self.log_scroll.unwrap_or(max).min(max) as isize;
+                    let top = (top + step * WHEEL_LINES).max(0) as usize;
+                    self.log_scroll = (top < max).then_some(top);
                 }
             } else if mouse.press && mouse.base() == 0 {
+                self.notice = None;
                 let click = self.layout.clicks.iter().find(|(row, _)| *row == mouse.row);
                 match click.map(|(_, c)| *c) {
                     Some(Click::Agent(i)) => self.select(i),
                     Some(Click::New) => {
+                        self.resume = None;
                         self.menu = if self.menu.is_some() { None } else { Some(0) };
                     }
                     Some(Click::Choice(i)) => {
@@ -566,7 +571,7 @@ impl Daemon {
                     1
                 }
                 // 矢印以外のキーの並びは読み飛ばす
-                [0x1b, b'[' | b'O', _, ..] => 3,
+                [0x1b, b'[' | b'O', ..] => input::escape_len(bytes),
                 [0x1b, ..] | [b'q', ..] => {
                     self.menu = None;
                     1
@@ -707,6 +712,7 @@ impl Daemon {
             };
             self.notice = Some(message);
         }
+        self.log_scroll = None;
         if index < self.active || self.active >= self.agents.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -822,7 +828,7 @@ struct List<'a> {
     menu: Option<usize>,
     notice: Option<&'a str>,
     show_log: bool,
-    log_scroll: usize,
+    log_scroll: Option<usize>,
     /// working のアイコンの何コマ目か
     frame: usize,
 }
@@ -959,11 +965,10 @@ impl List<'_> {
         let Some(agent) = agent else {
             return 0;
         };
-        let lines = agent.log.lines(inner.width as usize);
-        let max = lines.len().saturating_sub(inner.height as usize);
-        let skip = max - self.log_scroll.min(max);
-        let shown = lines.into_iter().skip(skip).take(inner.height as usize);
-        frame.render_widget(Paragraph::new(shown.collect::<Vec<_>>()), inner);
+        let (width, height) = (inner.width as usize, inner.height as usize);
+        let max = agent.log.len(width).saturating_sub(height);
+        let skip = self.log_scroll.unwrap_or(max).min(max);
+        frame.render_widget(Paragraph::new(agent.log.slice(width, skip, height)), inner);
         max
     }
 }
@@ -975,6 +980,8 @@ fn encode_mouse(screen: &vt100::Screen, mouse: Mouse) -> Option<Vec<u8>> {
         Mode::None => return None,
         // 押したときだけ知らせる形では、離したことは知らせない
         Mode::Press if !mouse.press => return Some(Vec::new()),
+        // 押したまま動かしたことは、それを求めたエージェントにだけ知らせる
+        Mode::Press | Mode::PressRelease if mouse.button & 32 != 0 => return Some(Vec::new()),
         _ => {}
     }
     let (col, row) = (mouse.col + 1, mouse.row + 1);
@@ -1118,6 +1125,28 @@ mod tests {
         let lost: Vec<&str> = daemon.lost.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(lost, ["long"]);
         assert_eq!(daemon.notice.as_deref(), Some("long exited unexpectedly"));
+    }
+
+    #[test]
+    fn マウスを使うエージェントにはその形式で渡す() {
+        let mut p = vt100::Parser::default();
+        let wheel = Mouse {
+            button: 64,
+            col: 2,
+            row: 0,
+            press: true,
+        };
+        assert_eq!(encode_mouse(p.screen(), wheel), None);
+        p.process(b"\x1b[?1002h\x1b[?1006h");
+        assert_eq!(encode_mouse(p.screen(), wheel).unwrap(), b"\x1b[<64;3;1M");
+        p.process(b"\x1b[?1006l");
+        let release = Mouse {
+            button: 0,
+            col: 0,
+            row: 0,
+            press: false,
+        };
+        assert_eq!(encode_mouse(p.screen(), release).unwrap(), b"\x1b[M#!!");
     }
 
     #[test]

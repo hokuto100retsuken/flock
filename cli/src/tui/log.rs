@@ -1,5 +1,5 @@
 //! エージェントが何をしたかのログ。指示とツールの入力・結果を、押して開かなくても読めるよう最初から展開して出す
-use std::{collections::VecDeque, fs};
+use std::{cell::RefCell, collections::VecDeque, fs};
 
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -11,12 +11,16 @@ use unicode_width::UnicodeWidthChar;
 const LIMIT: usize = 100;
 /// 1件の詳細で出す行数。長い結果で他の件が押し出されないよう、これを超えた分は省く
 const DETAIL_LINES: usize = 200;
+/// 詳細の1行で出す文字数。1行に収めたファイルの中身などで重くならないよう、これを超えた分は省く
+const LINE_CHARS: usize = 1000;
 
 struct Entry {
     time: String,
     text: String,
     /// フックが書いた詳細。1行目の見出しと重なる分は除いてある
     detail: Vec<String>,
+    /// 折り返した行と、そのときの幅。毎回折り返さないよう覚えておく
+    wrapped: RefCell<Option<(usize, Vec<Line<'static>>)>>,
 }
 
 #[derive(Default)]
@@ -45,13 +49,48 @@ impl Log {
             time: time.to_owned(),
             detail: detail_lines(&detail, summary),
             text,
+            wrapped: RefCell::default(),
         });
     }
 
-    /// width の幅で折り返した行。古いものが上
-    pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    /// width の幅で折り返したときの行数
+    pub fn len(&self, width: usize) -> usize {
+        self.entries.iter().map(|e| e.wrap(width).len()).sum()
+    }
+
+    /// width の幅で折り返した行のうち、上から skip 行を飛ばした take 行。古いものが上
+    pub fn slice(&self, width: usize, skip: usize, take: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        let mut skip = skip;
         for entry in &self.entries {
+            if lines.len() >= take {
+                break;
+            }
+            let wrapped = entry.wrap(width);
+            if skip >= wrapped.len() {
+                skip -= wrapped.len();
+                continue;
+            }
+            lines.extend(wrapped[skip..].iter().take(take - lines.len()).cloned());
+            skip = 0;
+        }
+        lines
+    }
+}
+
+impl Entry {
+    fn wrap(&self, width: usize) -> std::cell::RefMut<'_, Vec<Line<'static>>> {
+        let mut wrapped = self.wrapped.borrow_mut();
+        if wrapped.as_ref().is_none_or(|(w, _)| *w != width) {
+            *wrapped = Some((width, self.lines(width)));
+        }
+        std::cell::RefMut::map(wrapped, |w| &mut w.as_mut().unwrap().1)
+    }
+
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let entry = self;
+        let mut lines = Vec::new();
+        {
             let style = match entry.text.chars().next() {
                 // 指示は操作と見分けやすいよう太字にする
                 Some('>') => Style::new().add_modifier(Modifier::BOLD),
@@ -98,7 +137,13 @@ fn detail_lines(detail: &str, summary: &str) -> Vec<String> {
         .unwrap_or(lines.len());
     let mut lines: Vec<String> = lines[start..]
         .iter()
-        .map(|l| l.replace('\t', "    "))
+        .map(|l| {
+            let line = l.replace('\t', "    ");
+            match line.char_indices().nth(LINE_CHARS) {
+                Some((end, _)) => format!("{}…", &line[..end]),
+                None => line,
+            }
+        })
         .collect();
     if lines.len() > DETAIL_LINES {
         let more = lines.len() - DETAIL_LINES;
@@ -129,7 +174,7 @@ mod tests {
     use super::*;
 
     fn texts(log: &Log, width: usize) -> Vec<String> {
-        log.lines(width)
+        log.slice(width, 0, usize::MAX)
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
@@ -155,6 +200,15 @@ mod tests {
                 "12:04 ✓ done"
             ]
         );
+        assert_eq!(log.len(40), 7);
+        assert_eq!(texts_of(&log.slice(40, 5, 10)), ["  a.txt", "12:04 ✓ done"]);
+    }
+
+    fn texts_of(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
     }
 
     #[test]

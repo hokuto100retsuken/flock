@@ -89,7 +89,7 @@ pub fn save(agents: &[Saved]) -> String {
         .map(|a| {
             format!(
                 "{}\t{}\t{}\t{}\n",
-                a.name,
+                a.name.replace(['\t', '\n', '\r'], " "),
                 a.cwd.display(),
                 a.kind.as_str(),
                 a.session.as_deref().unwrap_or_default()

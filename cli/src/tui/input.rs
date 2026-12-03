@@ -31,6 +31,18 @@ pub fn split(bytes: &[u8]) -> Vec<Input> {
     inputs
 }
 
+/// ESC [ や ESC O で始まるキーの並びの長さ。途中で切れていれば残り全部
+pub fn escape_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [0x1b, b'O', _, ..] => 3,
+        [0x1b, b'[', rest @ ..] => rest
+            .iter()
+            .position(|b| (0x40..=0x7e).contains(b))
+            .map_or(bytes.len(), |end| end + 3),
+        _ => 1,
+    }
+}
+
 /// マウスの操作1つ。クライアントの端末に SGR 形式で報告させている
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mouse {
@@ -134,6 +146,14 @@ mod tests {
         );
         assert_eq!(wheel.wheel(), Some(1));
         assert_eq!(mice(b"\x1b[<1;2"), vec![Piece::Bytes(b"\x1b[<1;2")]);
+    }
+
+    #[test]
+    fn キーの並びは終わりの文字までを1つと数える() {
+        assert_eq!(escape_len(b"\x1b[200~abc"), 6);
+        assert_eq!(escape_len(b"\x1b[1;5Cx"), 6);
+        assert_eq!(escape_len(b"\x1bOP"), 3);
+        assert_eq!(escape_len(b"\x1b[1;5"), 5);
     }
 
     #[test]

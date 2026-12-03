@@ -258,13 +258,15 @@ fn render<C: vt100::Callbacks>(parser: &mut vt100::Parser<C>, area: Rect) -> Buf
     draw(parser.screen(), 0, top, &mut buf);
     // 遡っていることが分かるよう、右上に何行遡ったかを出す
     let mark = format!(" ↑{offset} ");
-    let x = area.right().saturating_sub(mark.chars().count() as u16);
-    buf.set_string(
-        x,
-        area.y,
-        mark,
-        Style::new().fg(Color::Black).bg(Color::Yellow),
-    );
+    let width = mark.chars().count() as u16;
+    if width <= area.width {
+        buf.set_string(
+            area.right() - width,
+            area.y,
+            mark,
+            Style::new().fg(Color::Black).bg(Color::Yellow),
+        );
+    }
     buf
 }
 
@@ -276,9 +278,12 @@ fn input_box(screen: &vt100::Screen) -> u16 {
     let rules: Vec<u16> = screen
         .rows(0, cols)
         .enumerate()
+        // /rename した会話では、上の線の途中に名前が入る
         .filter(|(_, line)| {
             let line = line.trim();
-            line.chars().count() >= 10 && line.chars().all(|c| c == '─')
+            line.starts_with('─')
+                && line.ends_with('─')
+                && line.chars().filter(|c| *c == '─').count() >= 10
         })
         .map(|(i, _)| i as u16)
         .collect();
@@ -367,19 +372,19 @@ mod tests {
 
     #[test]
     fn 遡っている間も入力欄は今の内容のまま一番下に残す() {
-        let mut p = vt100::Parser::new(nonzero(6), nonzero(12), 100);
+        let mut p = vt100::Parser::new(nonzero(6), nonzero(16), 100);
         for i in 0..20 {
             p.process(format!("line{i}\r\n").as_bytes());
         }
-        p.process("────────────\r\n> hi\r\n────────────\r\n? help".as_bytes());
+        p.process("──────── name ──\r\n> hi\r\n────────────────\r\n? help".as_bytes());
         p.screen_mut().set_scrollback(5);
-        let buf = render(&mut p, Rect::new(0, 0, 12, 6));
+        let buf = render(&mut p, Rect::new(0, 0, 16, 6));
         let rows: Vec<String> = (0..6)
-            .map(|y| (0..12).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| (0..16).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect();
-        assert_eq!(rows[0].trim_end(), "line13   ↑5");
+        assert_eq!(rows[0].trim_end(), "line13       ↑5");
         assert_eq!(rows[1].trim_end(), "line14");
-        assert_eq!(rows[2], "────────────");
+        assert_eq!(rows[2], "──────── name ──");
         assert_eq!(rows[3].trim_end(), "> hi");
         assert_eq!(rows[5].trim_end(), "? help");
     }

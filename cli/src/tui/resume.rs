@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
 };
 
-use super::agents::Kind;
+use super::{agents::Kind, input};
 use crate::{history, hook::Local};
 
 /// 一覧でフォルダ名に取る幅
@@ -41,7 +41,8 @@ impl Conversation {
             session,
             updated: Local::at(entry.updated as libc::time_t).date_clock(),
             cwd: PathBuf::from(entry.cwd),
-            title: entry.title,
+            // エージェントの名前になり、タブ区切りで書き出すので1行にする
+            title: entry.title.replace(['\t', '\n', '\r'], " "),
         })
     }
 
@@ -120,7 +121,7 @@ impl Resume {
                     3
                 }
                 // 矢印以外のキーの並びは読み飛ばす
-                [0x1b, b'[' | b'O', _, ..] => 3,
+                [0x1b, b'[' | b'O', ..] => input::escape_len(bytes),
                 [0x1b, ..] | [0x03, ..] => return Action::Close,
                 [b'\r' | b'\n', ..] => {
                     return match self.filtered().get(self.selected) {
@@ -248,6 +249,13 @@ mod tests {
         r.keys(b"\x7f\x7f");
         r.keys("ログ".as_bytes());
         assert_eq!(sessions(&r), ["c1"]);
+    }
+
+    #[test]
+    fn 貼り付けや矢印以外のキーの並びは文字として入れない() {
+        let mut r = resume();
+        r.keys(b"\x1b[200~read\x1b[201~\x1b[3~\x1b[1;5C");
+        assert_eq!(r.query, "read");
     }
 
     #[test]
