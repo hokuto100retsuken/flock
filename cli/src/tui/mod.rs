@@ -8,6 +8,7 @@ mod log;
 mod proto;
 mod repos;
 mod resume;
+mod select;
 mod term;
 mod worktree;
 

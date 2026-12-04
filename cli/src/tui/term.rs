@@ -167,6 +167,11 @@ impl Term {
         render(&mut self.parser, area)
     }
 
+    /// エージェントがクリップボードに入れようとした中身。取り出したら空にする
+    pub fn take_clipboard(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.parser.callbacks_mut().clipboard)
+    }
+
     /// エージェントが付けたウィンドウのタイトル
     pub fn title(&self) -> &str {
         &self.parser.callbacks().title
@@ -204,11 +209,17 @@ struct Notes {
     /// エージェントから端末への問い合わせに返す答え。本物の端末の代わりに flock が答える
     replies: Vec<u8>,
     title: String,
+    /// エージェントがクリップボードに入れようとした中身（base64 のまま）
+    clipboard: Vec<Vec<u8>>,
 }
 
 impl vt100::Callbacks for Notes {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title).into_owned();
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        self.clipboard.push(data.to_vec());
     }
 
     fn unhandled_csi(

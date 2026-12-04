@@ -92,7 +92,11 @@ When you started exploring in the main folder and want a branch after all, press
 
 The mouse wheel scrolls the selected agent's terminal. While you look back, Claude Code's input box (the lines between the `───` rules and below) stays at the bottom. Typing jumps back to the bottom. If the agent uses the mouse itself (Claude Code's default full-screen mode does), the wheel goes to the agent. The wheel over the log scrolls the log.
 
-flock receives mouse events, so select text with `Shift` held (in most terminals).
+### Copying
+
+Drag over the agent's terminal to select text. Releasing the button copies it to the clipboard, and only the agent's terminal is selected, not the list on the left. A click without dragging goes to the agent. Copying uses OSC 52, so the terminal must allow programs to write to the clipboard (Ghostty does by default; in iTerm2, turn on "Applications in terminal may access clipboard"). When an agent copies something itself, flock passes it to the terminal the same way.
+
+To use the terminal's own selection instead, hold `Shift` while dragging (in most terminals).
 
 ### Reopening agents
 

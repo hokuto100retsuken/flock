@@ -30,7 +30,9 @@ use super::{
     proto::{self, Reply, Request},
     repos::{self, Picker},
     resume::{self, Action, Conversation, Resume},
-    saved_path, socket_path,
+    saved_path,
+    select::{self, Selection},
+    socket_path,
     term::Term,
     worktree,
 };
@@ -242,6 +244,12 @@ struct Daemon {
     diff: Option<Diff>,
     /// 一覧の下に出す、起動できなかったときの文言
     notice: Option<String>,
+    /// 右の画面でドラッグして選んでいる範囲
+    selection: Option<Selection>,
+    /// 最後に描いた右の画面。選んだ文字をここから読む
+    shown: Option<ratatui::buffer::Buffer>,
+    /// 次に描くときにクライアントへ送る、クリップボードへの書き込み
+    clipboard: Vec<u8>,
     /// エージェントの並びの書き出し先。テストでは書き出さない
     saved_path: Option<PathBuf>,
     /// 最後に書き出した中身。変わったときだけ書き出す
@@ -337,6 +345,9 @@ impl Daemon {
             creating: Vec::new(),
             typed: Instant::now(),
             notice: None,
+            selection: None,
+            shown: None,
+            clipboard: Vec::new(),
             saved_path,
             saved: String::new(),
             lost: Vec::new(),
@@ -354,6 +365,10 @@ impl Daemon {
             Event::Output(id, bytes) => {
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.term.id == id) {
                     agent.term.process(&bytes);
+                    // エージェントがクリップボードに入れようとしたら、クライアントの端末に頼む
+                    for encoded in agent.term.take_clipboard() {
+                        self.clipboard.extend(select::clipboard_sequence(&encoded));
+                    }
                 }
             }
             Event::Closed(id) => self.close(id),
@@ -546,6 +561,7 @@ impl Daemon {
     fn select(&mut self, index: usize) {
         if index < self.agents.len() {
             self.active = index;
+            self.selection = None;
             self.agents[index].read_branch();
             self.log_scroll = None;
             self.seen();
@@ -611,6 +627,7 @@ impl Daemon {
             return;
         }
         self.typed = Instant::now();
+        self.selection = None;
         if let Some(agent) = self.agents.get_mut(self.active) {
             // 遡っている間に打ったら、打った内容が見えるよう一番下に戻す
             agent.term.scroll(-(agent.term.scrolled() as isize));
@@ -665,6 +682,50 @@ impl Daemon {
             col: mouse.col - width,
             ..mouse
         };
+        // 左ボタンでのドラッグは flock が選択に使い、離したらコピーする。動かさなければクリックとして渡す
+        let (rows, cols) = term_size(self.size);
+        let at = (
+            mouse.col.min(cols.saturating_sub(1)),
+            mouse.row.min(rows.saturating_sub(1)),
+        );
+        match (mouse.base(), mouse.press, &mut self.selection) {
+            (0, true, _) => {
+                self.selection = Some(Selection::new(at));
+                return;
+            }
+            (32, true, Some(selection)) => {
+                selection.extend(at);
+                return;
+            }
+            (0, false, Some(selection)) => {
+                let selection = *selection;
+                if selection.dragged {
+                    if let Some(shown) = &self.shown {
+                        let text = selection.text(shown);
+                        if !text.is_empty() {
+                            self.clipboard.extend(select::copy_sequence(&text));
+                        }
+                    }
+                    return;
+                }
+                self.selection = None;
+                let (col, row) = selection.anchor;
+                let press = Mouse { col, row, ..mouse };
+                for m in [
+                    Mouse {
+                        press: true,
+                        ..press
+                    },
+                    press,
+                ] {
+                    if let Some(bytes) = encode_mouse(agent.term.screen(), m) {
+                        agent.term.write(&bytes);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         // マウスを使うエージェントには、そのまま渡す
         if let Some(bytes) = encode_mouse(agent.term.screen(), mouse) {
             agent.term.write(&bytes);
@@ -1104,10 +1165,14 @@ impl Daemon {
         let (rows, cols) = term_size(self.size);
         let term_area = Rect::new(width, 0, cols, rows);
         // 遡っている間の描画は vt100 の画面を書き換えるので、借りる前に描いておく
-        let term_buf = self
+        let mut term_buf = self
             .agents
             .get_mut(self.active)
             .map(|a| a.term.render(term_area));
+        self.shown = term_buf.clone();
+        if let (Some(selection), Some(buf)) = (&self.selection, &mut term_buf) {
+            selection.highlight(buf);
+        }
         let Some(client) = &mut self.client else {
             return;
         };
@@ -1115,7 +1180,7 @@ impl Daemon {
             return;
         };
         let term = self.agents.get(self.active).map(|a| &a.term);
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.clipboard);
         if let Some(term) = term {
             let modes = Modes::of(term.screen());
             if screen.modes != Some(modes) {
@@ -1619,6 +1684,27 @@ mod tests {
             press: false,
         };
         assert_eq!(encode_mouse(p.screen(), release).unwrap(), b"\x1b[M#!!");
+    }
+
+    #[test]
+    fn 右の画面をドラッグして離すと選んだ文字をクライアントのクリップボードへ送る() {
+        let (mut daemon, mut peer) = daemon_with(&["a"], None);
+        daemon.handle(Event::Request(1, hello()));
+        let id = daemon.agents[0].term.id;
+        daemon.handle(Event::Output(id, b"hello".to_vec()));
+        daemon.render();
+        // 一覧の幅は 3 なので、右の画面は 4 列目から
+        let drag = b"\x1b[<0;4;1M\x1b[<32;8;1M\x1b[<0;8;1m".to_vec();
+        daemon.handle(Event::Request(1, Request::Input(drag)));
+        assert!(daemon.selection.is_some_and(|s| s.dragged));
+        daemon.render();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let expected = b"\x1b]52;c;aGVsbG8=\x07";
+        let copied = (0..10).any(|_| match Reply::read(&mut peer) {
+            Ok(Reply::Output(out)) => out.windows(expected.len()).any(|w| w == expected),
+            _ => false,
+        });
+        assert!(copied);
     }
 
     #[test]
