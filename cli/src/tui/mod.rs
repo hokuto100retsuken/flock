@@ -1,6 +1,7 @@
 //! デーモンがエージェントの端末を持ち、クライアントが画面を映す
 mod agents;
 mod client;
+mod copy;
 mod daemon;
 mod diff;
 mod input;

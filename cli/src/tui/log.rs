@@ -19,6 +19,8 @@ struct Entry {
     text: String,
     /// フックが書いた詳細。1行目の見出しと重なる分は除いてある
     detail: Vec<String>,
+    /// 応答が終わったときに、ユーザーに打ってもらうコマンド。右の画面で探してコピーできるようにする
+    blocks: Vec<String>,
     /// 折り返した行と、そのときの幅。毎回折り返さないよう覚えておく
     wrapped: RefCell<Option<(usize, Vec<Line<'static>>)>>,
 }
@@ -42,6 +44,15 @@ impl Log {
         } else {
             fs::read_to_string(file).unwrap_or_default()
         };
+        // 応答の終わりの詳細は、フックが書いたコマンドの一覧
+        let (detail, blocks) = if state == "stop" {
+            (
+                String::new(),
+                serde_json::from_str(&detail).unwrap_or_default(),
+            )
+        } else {
+            (detail, Vec::new())
+        };
         if self.entries.len() == LIMIT {
             self.entries.pop_front();
         }
@@ -49,6 +60,7 @@ impl Log {
             time: time.to_owned(),
             detail: detail_lines(&detail, summary),
             text,
+            blocks,
             wrapped: RefCell::default(),
         });
     }
@@ -56,6 +68,11 @@ impl Log {
     /// width の幅で折り返したときの行数
     pub fn len(&self, width: usize) -> usize {
         self.entries.iter().map(|e| e.wrap(width).len()).sum()
+    }
+
+    /// 応答の終わりに出てきたコマンド。新しいものから
+    pub fn blocks(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().rev().flat_map(|e| e.blocks.iter().map(String::as_str))
     }
 
     /// width の幅で折り返した行のうち、上から skip 行を飛ばした take 行。古いものが上
@@ -174,10 +191,7 @@ mod tests {
     use super::*;
 
     fn texts(log: &Log, width: usize) -> Vec<String> {
-        log.slice(width, 0, usize::MAX)
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect()
+        texts_of(&log.slice(width, 0, usize::MAX))
     }
 
     #[test]
@@ -209,6 +223,19 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn 応答の終わりのコマンドはログに出さず新しいものから返す() {
+        let file = std::env::temp_dir().join(format!("flock-log-stop-{}.txt", std::process::id()));
+        let mut log = Log::default();
+        fs::write(&file, r#"["a"]"#).unwrap();
+        log.record("stop", "12:04", file.to_str().unwrap(), "");
+        fs::write(&file, r#"["b", "c"]"#).unwrap();
+        log.record("stop", "12:05", file.to_str().unwrap(), "");
+        let _ = fs::remove_file(&file);
+        assert_eq!(texts(&log, 20), ["12:04 ✓ done", "12:05 ✓ done"]);
+        assert_eq!(log.blocks().collect::<Vec<_>>(), ["b", "c", "a"]);
     }
 
     #[test]

@@ -32,9 +32,17 @@ pub fn run(state: &str) {
     };
     let now = Local::now();
     let summary = summary(&input);
-    let file = summary
-        .as_ref()
-        .and_then(|_| write_detail(&input, &now))
+    let content = match &summary {
+        Some(_) => Some(detail(&input)),
+        // 応答が終わったら、ユーザーに打ってもらうコマンドをログでコピーできるよう書き出す
+        None if state == "stop" => {
+            let blocks = commands(&last_reply(&input));
+            (!blocks.is_empty()).then(|| json!(blocks).to_string())
+        }
+        None => None,
+    };
+    let file = content
+        .and_then(|content| write_detail(&content, &now))
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     tui::report(tui::Report {
@@ -104,7 +112,85 @@ fn detail(input: &Value) -> String {
     }
 }
 
-fn write_detail(input: &Value, now: &Local) -> Option<PathBuf> {
+/// 最後の応答の本文。Stop の入力に無ければ、会話の記録の末尾から最後の指示やツールの結果より後の本文を集める
+fn last_reply(input: &Value) -> String {
+    if let Some(text) = input["last_assistant_message"].as_str() {
+        return text.to_owned();
+    }
+    let Ok(transcript) = fs::read_to_string(str(&input["transcript_path"])) else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    for line in transcript.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match entry["type"].as_str() {
+            Some("user") => break,
+            Some("assistant") => {
+                for part in entry["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                {
+                    if part["type"] == "text" {
+                        texts.push(str(&part["text"]).to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    texts.reverse();
+    texts.join("\n")
+}
+
+/// 本文のコードブロックのうち、シェルで打つもの（言語がシェルか書かれていないもの）の中身
+fn commands(text: &str) -> Vec<String> {
+    const SHELLS: [&str; 7] = ["", "sh", "bash", "zsh", "fish", "shell", "console"];
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, String, bool, Vec<&str>)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        match &mut open {
+            None => {
+                if let Some(info) = trimmed.strip_prefix("```") {
+                    let fence = 3 + info.chars().take_while(|c| *c == '`').count();
+                    let lang = info
+                        .trim_start_matches('`')
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    open = Some((
+                        indent,
+                        "`".repeat(fence),
+                        SHELLS.contains(&lang),
+                        Vec::new(),
+                    ));
+                }
+            }
+            Some((fence_indent, fence, shell, lines)) => {
+                if trimmed.starts_with(fence.as_str())
+                    && trimmed.trim_end().chars().all(|c| c == '`')
+                {
+                    if *shell && lines.iter().any(|l| !l.trim().is_empty()) {
+                        blocks.push(lines.join("\n"));
+                    }
+                    open = None;
+                } else {
+                    // リストの中のブロックは、柵と同じだけ字下げされているので外す
+                    let cut = line.len() - line.trim_start().len();
+                    lines.push(&line[cut.min(*fence_indent)..]);
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn write_detail(content: &str, now: &Local) -> Option<PathBuf> {
     let dir = state_dir().join("events");
     fs::create_dir_all(&dir).ok()?;
     for entry in fs::read_dir(&dir).ok()?.flatten() {
@@ -119,7 +205,7 @@ fn write_detail(input: &Value, now: &Local) -> Option<PathBuf> {
         }
     }
     let path = dir.join(format!("{}-{}.txt", now.stamp(), process::id()));
-    fs::write(&path, detail(input)).ok()?;
+    fs::write(&path, content).ok()?;
     Some(path)
 }
 
@@ -216,6 +302,36 @@ mod tests {
         let todo = json!({"hook_event_name": "PostToolUse", "tool_name": "TodoWrite", "tool_input": {"todos": []}});
         assert_eq!(summary(&todo).unwrap(), "TodoWrite");
         assert_eq!(summary(&json!({"hook_event_name": "Stop"})), None);
+    }
+
+    #[test]
+    fn コピーするのはシェルのコードブロックの中身だけ() {
+        let text = "打ってください\n\n```sh\nbrew install a \\\n  --b\n```\n\n```rust\nfn main() {}\n```\n\n1. 次に\n   ```\n   ! gh auth login\n   ```";
+        assert_eq!(
+            commands(text),
+            ["brew install a \\\n  --b", "! gh auth login"]
+        );
+        assert!(commands("```sh\n\n```").is_empty());
+    }
+
+    #[test]
+    fn 最後の応答は会話の記録の最後の指示より後の本文() {
+        let path = std::env::temp_dir().join(format!("flock-transcript-{}.jsonl", process::id()));
+        let lines = [
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "前の応答"}]}}),
+            json!({"type": "user", "message": {"content": "指示"}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "A"}, {"type": "tool_use"}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result"}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "B"}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "C"}]}}),
+            json!({"type": "system"}),
+        ];
+        let body: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        fs::write(&path, body.join("\n")).unwrap();
+        let reply = last_reply(&json!({"transcript_path": path}));
+        let _ = fs::remove_file(&path);
+        assert_eq!(reply, "B\nC");
+        assert_eq!(last_reply(&json!({"last_assistant_message": "D"})), "D");
     }
 
     #[test]

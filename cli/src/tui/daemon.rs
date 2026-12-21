@@ -23,6 +23,7 @@ use ratatui::{
 
 use super::{
     agents::{self, Kind, Saved, Status},
+    copy,
     create_socket_dir,
     diff::{self, Diff},
     input::{self, Key, Mouse, Piece},
@@ -145,6 +146,8 @@ const QUICK_EXIT: Duration = Duration::from_secs(5);
 /// working のアイコンをこの順に回す
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPIN: Duration = Duration::from_millis(100);
+/// [copy] を押したときに白くしておく時間
+const FLASH: Duration = Duration::from_millis(200);
 /// ＋ new のリポジトリの選択肢で、一度に出す候補の数
 const REPO_ROWS: usize = 8;
 /// ホイール1回で動かす行数
@@ -248,6 +251,10 @@ struct Daemon {
     selection: Option<Selection>,
     /// 最後に描いた右の画面。選んだ文字をここから読む
     shown: Option<ratatui::buffer::Buffer>,
+    /// 最後に描いた右の画面で見つけた、Claude が打ってもらうよう書いたコマンド
+    copies: Vec<copy::Found>,
+    /// [copy] を押したコマンドの1行目と、押した時刻。少しの間白くする
+    flashed: Option<(u16, Instant)>,
     /// 次に描くときにクライアントへ送る、クリップボードへの書き込み
     clipboard: Vec<u8>,
     /// エージェントの並びの書き出し先。テストでは書き出さない
@@ -347,6 +354,8 @@ impl Daemon {
             notice: None,
             selection: None,
             shown: None,
+            copies: Vec::new(),
+            flashed: None,
             clipboard: Vec::new(),
             saved_path,
             saved: String::new(),
@@ -357,7 +366,8 @@ impl Daemon {
     }
 
     fn spinning(&self) -> bool {
-        self.client.is_some() && self.agents.iter().any(|a| a.status == Status::Working)
+        self.client.is_some()
+            && (self.agents.iter().any(|a| a.status == Status::Working) || self.flashed.is_some())
     }
 
     fn handle(&mut self, event: Event) {
@@ -688,6 +698,16 @@ impl Daemon {
             mouse.col.min(cols.saturating_sub(1)),
             mouse.row.min(rows.saturating_sub(1)),
         );
+        // コマンドの [copy] を押したらコピーする。選択やエージェントへのクリックにはしない
+        if mouse.base() == 0 && at.0 >= copy::label_col(cols) {
+            if let Some(found) = self.copies.iter().find(|f| f.label == at.1) {
+                if mouse.press {
+                    self.clipboard.extend(select::copy_sequence(&found.text));
+                    self.flashed = Some((found.top, Instant::now()));
+                }
+                return;
+            }
+        }
         match (mouse.base(), mouse.press, &mut self.selection) {
             (0, true, _) => {
                 self.selection = Some(Selection::new(at));
@@ -1170,6 +1190,16 @@ impl Daemon {
             .get_mut(self.active)
             .map(|a| a.term.render(term_area));
         self.shown = term_buf.clone();
+        self.flashed = self.flashed.filter(|(_, at)| at.elapsed() < FLASH);
+        let flash = self.flashed.map(|(row, _)| row);
+        self.copies = match (&mut term_buf, self.agents.get(self.active)) {
+            (Some(buf), Some(agent)) if self.resume.is_none() && self.diff.is_none() => {
+                let found = copy::find(buf, agent.log.blocks());
+                copy::mark(buf, &found, flash);
+                found
+            }
+            _ => Vec::new(),
+        };
         if let (Some(selection), Some(buf)) = (&self.selection, &mut term_buf) {
             selection.highlight(buf);
         }
